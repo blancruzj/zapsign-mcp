@@ -15,8 +15,8 @@ working with an AI agent without handing it your signers' personal data:
 - **You keep the whole answer** in a local log; the agent gets the entry's id, never where the log is.
 - **No dependencies.** One Node file speaks MCP over stdio; nothing to build or install.
 
-This project is not affiliated with ZapSign. ZapSign publishes its own MCP server at
-[ZapSign/api-mcp](https://github.com/ZapSign/api-mcp).
+This project is not affiliated with ZapSign. ZapSign publishes its own official MCP server as
+[mcp-server-zapsign](https://www.npmjs.com/package/mcp-server-zapsign).
 
 ## Requirements
 
@@ -28,19 +28,29 @@ This project is not affiliated with ZapSign. ZapSign publishes its own MCP serve
 
 Pick one:
 
-- **From npm** (recommended). Nothing to download by hand: Claude Code starts the server with
-  `npx -y zapsign-mcp@1.0.1 <environment>`, which fetches that exact version the first time and reuses it
+- **As a Claude Code plugin** (the shortest way in Claude Code). In a session:
+
+  ```
+  /plugin install zapsign-mcp --marketplace blancruzj/zapsign-mcp
+  ```
+
+  On Claude Code before 2.1.275, add the marketplace first: `/plugin marketplace add blancruzj/zapsign-mcp`,
+  then `/plugin install zapsign-mcp@zapsign-mcp`. The plugin adds both servers, `zapsign-sandbox` and
+  `zapsign-prod`, started from npm at the plugin's version, so skip step 2 of the setup. A plugin cannot
+  bring permission rules or sandbox settings: step 3 still applies, with the plugin's example file.
+- **From npm.** Nothing to download by hand: Claude Code starts the server with
+  `npx -y zapsign-mcp@1.0.2 <environment>`, which fetches that exact version the first time and reuses it
   after that. The version is pinned on purpose: a new release runs only when you change the number.
   Every version on [npm](https://www.npmjs.com/package/zapsign-mcp) from 1.0.1 on is built from this
   repository by GitHub Actions and goes live only after its maintainer approves it with 2FA.
 - **From source.** Clone the repository and start the server with Node; update it with `git pull`.
 
   ```sh
-  git clone https://github.com/BlancasJ/zapsign-mcp.git ~/zapsign-mcp
+  git clone https://github.com/blancruzj/zapsign-mcp.git ~/zapsign-mcp
   ```
 
   Then, in the commands below, use `node ~/zapsign-mcp/bin/zapsign-mcp.js sandbox` in place of
-  `npx -y zapsign-mcp@1.0.1 sandbox`.
+  `npx -y zapsign-mcp@1.0.2 sandbox`.
 
 ## Setup
 
@@ -64,11 +74,11 @@ these names):
 
 ```sh
 # With the token in the Keychain (macOS)
-claude mcp add --scope user zapsign-sandbox -- npx -y zapsign-mcp@1.0.1 sandbox
-claude mcp add --scope user zapsign-prod -- npx -y zapsign-mcp@1.0.1 prod
+claude mcp add --scope user zapsign-sandbox -- npx -y zapsign-mcp@1.0.2 sandbox
+claude mcp add --scope user zapsign-prod -- npx -y zapsign-mcp@1.0.2 prod
 
 # With the token in a variable (any system). Claude Code keeps it in ~/.claude.json.
-claude mcp add --scope user zapsign-sandbox -e ZAPSIGN_SANDBOX_TOKEN=your-token -- npx -y zapsign-mcp@1.0.1 sandbox
+claude mcp add --scope user zapsign-sandbox -e ZAPSIGN_SANDBOX_TOKEN=your-token -- npx -y zapsign-mcp@1.0.2 sandbox
 ```
 
 Writes ask through a mark Claude Code honours (its MCP documentation, "Require approval for a specific
@@ -76,7 +86,9 @@ tool"). In `dontAsk` mode, which never asks, a write is refused instead.
 
 ### 3. Add the permission rules and the sandbox
 
-Merge [`examples/claude-settings.json`](examples/claude-settings.json) into `~/.claude/settings.json`:
+Merge [`examples/claude-settings.json`](examples/claude-settings.json) into `~/.claude/settings.json`; with
+the plugin, merge [`examples/claude-settings-plugin.json`](examples/claude-settings-plugin.json) instead,
+since Claude Code names a plugin's tools `mcp__plugin_zapsign-mcp_zapsign-sandbox__…`:
 
 - `permissions.allow`: the reads (`get_*`, `list_*`) run without asking.
 - `permissions.ask`: each verb that changes something (`create_*`, `add_*`, `update_*`, `delete_*`…) asks.
@@ -226,9 +238,12 @@ server must have a tool for: the Postman collection's, and the ones only the doc
 
 ### Releasing
 
-1. In a pull request, set the new version in `package.json`, in `server.json` (twice) and in the README's
-   `npx` commands. The tests fail until all of them agree.
-2. Once it is merged, publish a GitHub release whose tag is `v` and that version, such as `v1.0.1`.
+1. In a pull request, set the new version in `package.json`, in `server.json` (twice), in
+   `.claude-plugin/plugin.json` (its `version` and both `npx` commands) and in the README's `npx`
+   commands. The tests fail until all of them agree.
+2. Once it is merged, publish a GitHub release whose tag is `v` and that version, such as `v1.0.2`. The
+   plugin follows `main`, so its users can update to a version npm does not have yet: release and approve
+   soon after the merge.
 3. The [`publish`](.github/workflows/publish.yml) workflow checks the tag against the version, runs the
    tests and stages the version on npm through npm's trusted publishing (no token).
 4. Approve the staged version on [npmjs.com](https://www.npmjs.com/package/zapsign-mcp) with 2FA. Only

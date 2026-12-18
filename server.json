@@ -1,18 +1,18 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.BlancasJ/zapsign-mcp",
+  "name": "io.github.blancruzj/zapsign-mcp",
   "title": "ZapSign (unofficial)",
   "description": "ZapSign e-signature API: reads run freely, writes ask first, personal data filtered out.",
   "repository": {
-    "url": "https://github.com/BlancasJ/zapsign-mcp",
+    "url": "https://github.com/blancruzj/zapsign-mcp",
     "source": "github"
   },
-  "version": "1.0.1",
+  "version": "1.0.2",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "zapsign-mcp",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "transport": {
         "type": "stdio"
       },

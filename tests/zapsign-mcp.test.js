@@ -32,10 +32,10 @@ test('the server reports the version of its package', async () => {
 });
 
 // The README pins the version that npx runs, so a release bumps it there too.
-test('every version the README pins is the package\'s, 1.0.1', () => {
+test('every version the README pins is the package\'s, 1.0.2', () => {
   const { version } = require('../package.json');
   const pinned = [...fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8').matchAll(/zapsign-mcp@(\d+\.\d+\.\d+)/g)].map((found) => found[1]);
-  assert.equal(version, '1.0.1');
+  assert.equal(version, '1.0.2');
   assert.ok(pinned.length > 0);
   assert.deepEqual([...new Set(pinned)], [version]);
 });
@@ -627,11 +627,17 @@ test('the real command, with no key variable and none in the Keychain: it says h
 const { TOOLS } = require(SERVER);
 const COLLECTION = require('./zapsign-collection.json').requests;
 const DOCUMENTED = require('./zapsign-collection.json').documented;
-const SETTINGS = require('../examples/claude-settings.json');
+// Two example settings: one for the servers added with `claude mcp add`, named zapsign-sandbox and
+// zapsign-prod, and one for the plugin, whose tools Claude Code names mcp__plugin_<plugin>_<server>__….
 const SERVERS = ['zapsign-sandbox', 'zapsign-prod'];
+const EXAMPLES = [
+  { file: 'claude-settings.json', settings: require('../examples/claude-settings.json'), server: (name) => name },
+  { file: 'claude-settings-plugin.json', settings: require('../examples/claude-settings-plugin.json'), server: (name) => `plugin_zapsign-mcp_${name}` },
+];
 const literal = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const matches = (rule, name) => new RegExp('^' + rule.split('*').map(literal).join('.*') + '$').test(name);
-const ruled = (list, name) => (SETTINGS.permissions[list] || []).some((rule) => matches(rule, name));
+const ruled = (settings, list, name) => (settings.permissions[list] || []).some((rule) => matches(rule, name));
+const readJson = (file) => JSON.parse(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'));
 const hello = (server, clientInfo) => call(server, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo });
 const claude = async (over = {}) => {
   const server = quiet(over);
@@ -639,23 +645,47 @@ const claude = async (over = {}) => {
   return server;
 };
 
-test('the example settings deny the agent\'s file tools the default log folder', () => {
-  const { logRootFor } = require(SERVER);
-  assert.ok(SETTINGS.permissions.deny.includes(`Read(~/${path.relative('/h', logRootFor({}, '/h'))}/**)`));
-});
+for (const { file, settings: SETTINGS } of EXAMPLES) {
+  test(`${file} denies the agent's file tools the default log folder`, () => {
+    const { logRootFor } = require(SERVER);
+    assert.ok(SETTINGS.permissions.deny.includes(`Read(~/${path.relative('/h', logRootFor({}, '/h'))}/**)`));
+  });
 
-// Claude Code's Bash sandbox closes what a rule cannot: no program a shell command starts reads
-// the log, and no shell command reaches ZapSign's API, even with the key in hand. WebFetch
-// runs outside the sandbox, so a rule denies it the API. Commands keep asking as before.
-test('the example settings close the log and ZapSign\'s hosts to the sandbox, and the hosts to WebFetch', () => {
-  const { logRootFor } = require(SERVER);
-  const hosts = Object.values(ENVIRONMENTS).map((settings) => new URL(settings.host).hostname).sort();
-  const { sandbox } = SETTINGS;
-  assert.equal(sandbox.enabled, true);
-  assert.equal(sandbox.autoAllowBashIfSandboxed, false);
-  assert.deepEqual([...sandbox.network.deniedDomains].sort(), hosts);
-  assert.deepEqual(sandbox.filesystem.denyRead, [`~/${path.relative('/h', logRootFor({}, '/h'))}`]);
-  for (const host of hosts) assert.ok(SETTINGS.permissions.deny.includes(`WebFetch(domain:${host})`), `WebFetch(domain:${host})`);
+  // Claude Code's Bash sandbox closes what a rule cannot: no program a shell command starts reads
+  // the log, and no shell command reaches ZapSign's API, even with the key in hand. WebFetch
+  // runs outside the sandbox, so a rule denies it the API. Commands keep asking as before.
+  test(`${file} closes the log and ZapSign's hosts to the sandbox, and the hosts to WebFetch`, () => {
+    const { logRootFor } = require(SERVER);
+    const hosts = Object.values(ENVIRONMENTS).map((settings) => new URL(settings.host).hostname).sort();
+    const { sandbox } = SETTINGS;
+    assert.equal(sandbox.enabled, true);
+    assert.equal(sandbox.autoAllowBashIfSandboxed, false);
+    assert.deepEqual([...sandbox.network.deniedDomains].sort(), hosts);
+    assert.deepEqual(sandbox.filesystem.denyRead, [`~/${path.relative('/h', logRootFor({}, '/h'))}`]);
+    for (const host of hosts) assert.ok(SETTINGS.permissions.deny.includes(`WebFetch(domain:${host})`), `WebFetch(domain:${host})`);
+  });
+}
+
+// The repository is also a Claude Code plugin and its own marketplace. The plugin starts the npm
+// package at this very version, once per environment, and passes the key variable only when it
+// is set: an unset one would reach the server as the literal text ${…}, and the Keychain would
+// never be asked. The servers live in the manifest, not in a .mcp.json at the root, which would
+// also offer them to anyone who opens Claude Code in this repository.
+test('the plugin starts this version from npm for each environment, with its key variable when set', () => {
+  const pkg = require('../package.json');
+  const manifest = readJson('.claude-plugin/plugin.json');
+  const marketplace = readJson('.claude-plugin/marketplace.json');
+  const { mcpServers } = manifest;
+  assert.equal(fs.existsSync(path.join(__dirname, '..', '.mcp.json')), false);
+  assert.equal(manifest.name, pkg.name);
+  assert.equal(manifest.version, pkg.version);
+  assert.deepEqual(marketplace.plugins.map((plugin) => [plugin.name, plugin.source]), [[pkg.name, './']]);
+  assert.deepEqual(Object.keys(mcpServers), SERVERS);
+  for (const [environment, settings] of Object.entries(ENVIRONMENTS)) {
+    const spec = mcpServers[`zapsign-${environment}`];
+    assert.deepEqual([spec.command, ...spec.args], ['npx', '-y', `${pkg.name}@${pkg.version}`, environment]);
+    assert.deepEqual(spec.env, { [settings.variable]: `\${${settings.variable}:-}` });
+  }
 });
 
 // The MCP Registry lists the server from server.json and proves the npm package is its own by
@@ -663,11 +693,11 @@ test('the example settings close the log and ZapSign\'s hosts to the sandbox, an
 test('server.json describes this package, at its version, with the environments and their key variables', () => {
   const pkg = require('../package.json');
   const server = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'server.json'), 'utf8'));
-  assert.equal(pkg.mcpName, 'io.github.BlancasJ/zapsign-mcp');
+  assert.equal(pkg.mcpName, 'io.github.blancruzj/zapsign-mcp');
   assert.equal(server.name, pkg.mcpName);
   assert.equal(server.version, pkg.version);
   assert.ok(server.description.length <= 100, `description is ${server.description.length} characters`);
-  assert.equal(server.repository.url, 'https://github.com/BlancasJ/zapsign-mcp');
+  assert.equal(server.repository.url, 'https://github.com/blancruzj/zapsign-mcp');
   assert.equal(server.packages.length, 1);
   const [entry] = server.packages;
   assert.deepEqual([entry.registryType, entry.identifier, entry.version, entry.transport.type], ['npm', pkg.name, pkg.version, 'stdio']);
@@ -693,11 +723,13 @@ test('a GET is free and anything else asks first: names, marks and the example s
     assert.match(listed.name, reads ? /^(get|list)_/ : /^(?!get_|list_|read_)/);
     assert.equal(Boolean(listed._meta && listed._meta['anthropic/requiresUserInteraction'] === true), !reads, `${listed.name}: asks-first mark`);
     assert.equal(listed.annotations.readOnlyHint, reads, `${listed.name}: read-only hint`);
-    for (const server of SERVERS) {
-      const full = `mcp__${server}__${listed.name}`;
-      assert.equal(ruled('allow', full), reads, `${full}: allow rule`);
-      assert.equal(ruled('ask', full), !reads, `${full}: ask rule`);
-      assert.equal(ruled('deny', full), false, `${full}: deny rule`);
+    for (const { file, settings, server: named } of EXAMPLES) {
+      for (const server of SERVERS) {
+        const full = `mcp__${named(server)}__${listed.name}`;
+        assert.equal(ruled(settings, 'allow', full), reads, `${file} ${full}: allow rule`);
+        assert.equal(ruled(settings, 'ask', full), !reads, `${file} ${full}: ask rule`);
+        assert.equal(ruled(settings, 'deny', full), false, `${file} ${full}: deny rule`);
+      }
     }
   }
 });
