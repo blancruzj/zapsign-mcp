@@ -1,13 +1,10 @@
 {
   "name": "zapsign-mcp",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "mcpName": "io.github.blancruzj/zapsign-mcp",
   "description": "An MCP server for ZapSign's API: reads run freely, every write asks first, and the model sees a filtered copy of each answer.",
   "license": "MIT",
-  "author": {
-    "name": "Jorge Blancas Cruz",
-    "email": "jorge@blancruzj.dev"
-  },
+  "author": "Jorge Blancas Cruz",
   "homepage": "https://github.com/blancruzj/zapsign-mcp#readme",
   "bugs": {
     "url": "https://github.com/blancruzj/zapsign-mcp/issues"
