@@ -32,10 +32,9 @@ test('the server reports the version of its package', async () => {
 });
 
 // The README pins the version that npx runs, so a release bumps it there too.
-test('every version the README pins is the package\'s, 1.0.2', () => {
+test('every version the README pins is the package\'s', () => {
   const { version } = require('../package.json');
   const pinned = [...fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8').matchAll(/zapsign-mcp@(\d+\.\d+\.\d+)/g)].map((found) => found[1]);
-  assert.equal(version, '1.0.2');
   assert.ok(pinned.length > 0);
   assert.deepEqual([...new Set(pinned)], [version]);
 });
