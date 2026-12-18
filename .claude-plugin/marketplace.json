@@ -1,0 +1,13 @@
+{
+  "name": "zapsign-mcp",
+  "description": "The zapsign-mcp plugin: ZapSign's e-signature API in Claude Code.",
+  "owner": {
+    "name": "Jorge Blancas"
+  },
+  "plugins": [
+    {
+      "name": "zapsign-mcp",
+      "source": "./"
+    }
+  ]
+}
