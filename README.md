@@ -48,6 +48,7 @@ Pick one:
   after that. The version is pinned on purpose: a new release runs only when you change the number.
   Every version on [npm](https://www.npmjs.com/package/zapsign-mcp) from 1.0.1 on is built from this
   repository by GitHub Actions and goes live only after its maintainer approves it with 2FA.
+- **In Cursor or VS Code, reads only.** One click with the buttons in [Other clients](#other-clients).
 - **From source.** Clone the repository and start the server with Node; update it with `git pull`.
 
   ```sh
@@ -174,8 +175,10 @@ Writes (sandbox only, and each call asks first):
 | `update_partner_payment_status` | `POST /api/v1/partner/update-payment-status/` |
 
 A write takes the request's JSON as `body` and sends it to ZapSign as it is, so every option in
-[ZapSign's documentation](https://docs.zapsign.com.br) is available. Tokens and emails that go into a path
-are checked first, so they cannot point the request somewhere else.
+[ZapSign's documentation](https://docs.zapsign.com.br) is available. That includes a document written in
+Markdown (`markdown_text`) and signers in groups (`signature_groups`), both through `create_document`; its
+description tells the agent about them. Tokens and emails that go into a path are checked first, so they
+cannot point the request somewhere else.
 
 ## What the model sees
 
@@ -227,6 +230,20 @@ The server speaks plain MCP over stdio and works with any client. Only Claude Co
 `requiresUserInteraction` mark, so any other client is offered the reads only, and a write it calls anyway
 is refused.
 
+To add it to Cursor or VS Code in one click (each button adds one server, started from npm at this version):
+
+| | Sandbox | Production |
+| --- | --- | --- |
+| Cursor | [![Install zapsign-sandbox in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=zapsign-sandbox&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInphcHNpZ24tbWNwQDEuMC4zIiwic2FuZGJveCJdfQ%3D%3D) | [![Install zapsign-prod in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=zapsign-prod&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInphcHNpZ24tbWNwQDEuMC4zIiwicHJvZCJdfQ%3D%3D) |
+| VS Code | [![Install zapsign-sandbox in VS Code](https://img.shields.io/badge/VS_Code-Install_zapsign--sandbox-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode:mcp/install%3F%7B%22name%22%3A%22zapsign-sandbox%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22zapsign-mcp%401.0.3%22%2C%22sandbox%22%5D%7D) | [![Install zapsign-prod in VS Code](https://img.shields.io/badge/VS_Code-Install_zapsign--prod-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode:mcp/install%3F%7B%22name%22%3A%22zapsign-prod%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22zapsign-mcp%401.0.3%22%2C%22prod%22%5D%7D) |
+
+- **The token.** The buttons put none in the client's settings. On macOS the server reads it from the
+  Keychain ([step 1](#1-give-it-your-token)); elsewhere, add `ZAPSIGN_SANDBOX_TOKEN` or `ZAPSIGN_PROD_TOKEN`
+  to the server's `env` after installing.
+- **The log.** These clients have no rule like those of [step 3](#3-add-the-permission-rules-and-the-sandbox),
+  so nothing keeps their agent's own file and shell tools out of the log folder, where the answers are
+  whole. Claude Code with the example settings is the setup that closes it.
+
 ## Production writes
 
 `prod` is read-only on purpose. To write in production, remove `readOnly: true` from `ENVIRONMENTS` in
@@ -244,8 +261,9 @@ server must have a tool for: the Postman collection's, and the ones only the doc
 ### Releasing
 
 1. In a pull request, set the new version in `package.json`, in `server.json` (twice), in
-   `.claude-plugin/plugin.json` (its `version` and both `npx` commands) and in the README's `npx`
-   commands. The tests fail until all of them agree.
+   `.claude-plugin/plugin.json` (its `version` and both `npx` commands), in the README's `npx`
+   commands and in its install buttons (the failing test prints the links for the new version). The
+   tests fail until all of them agree.
 2. Once it is merged, publish a GitHub release whose tag is `v` and that version, such as `v1.0.3`. The
    plugin follows `main`, so its users can update to a version npm does not have yet: release and approve
    soon after the merge.

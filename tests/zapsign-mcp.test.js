@@ -39,6 +39,25 @@ test('every version the README pins is the package\'s', () => {
   assert.deepEqual([...new Set(pinned)], [version]);
 });
 
+// The README's one-click buttons for Cursor and VS Code carry the npx command inside the link,
+// base64 for Cursor and URL-encoded for VS Code, where the test above cannot read the version.
+// They start this version for each environment and carry no token. On a release this fails and
+// prints the links for the new version.
+test('the install buttons start this version for each environment, with no token in the link', () => {
+  const { name, version } = require('../package.json');
+  const readme = fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
+  const expected = Object.keys(ENVIRONMENTS).flatMap((environment) => {
+    const server = `zapsign-${environment}`;
+    const config = { command: 'npx', args: ['-y', `${name}@${version}`, environment] };
+    return [
+      `https://cursor.com/install-mcp?name=${server}&config=${encodeURIComponent(Buffer.from(JSON.stringify(config)).toString('base64'))}`,
+      `https://vscode.dev/redirect?url=vscode:mcp/install%3F${encodeURIComponent(JSON.stringify({ name: server, type: 'stdio', ...config }))}`,
+    ];
+  });
+  const found = [...readme.matchAll(/\((https:\/\/(?:cursor\.com\/install-mcp|vscode\.dev\/redirect)\?[^)\s]+)\)/g)].map((match) => match[1]);
+  assert.deepEqual(found.sort(), expected.sort());
+});
+
 test('a protocol version it does not know is answered with the newest it knows', async () => {
   const r = await call(quiet(), 'initialize', { protocolVersion: '1999-01-01', capabilities: {} });
   assert.equal(r.result.protocolVersion, '2025-06-18');
@@ -709,9 +728,19 @@ test('every request of the collection and of the documentation has a tool, and e
   const served = new Set(TOOLS.map((row) => `${row.method} ${row.template}`));
   const wanted = new Set([...COLLECTION, ...DOCUMENTED].map((request) => `${request.method} ${request.served || request.path}`));
   assert.equal(COLLECTION.length, 37);
-  assert.equal(DOCUMENTED.length, 13);
+  assert.equal(DOCUMENTED.length, 14);
   assert.deepEqual([...wanted].filter((request) => !served.has(request)), []);
   assert.deepEqual([...served].filter((request) => !wanted.has(request)), []);
+});
+
+// The documentation's ways into create_document that the collection does not show: a document
+// written in Markdown, and signers in groups. Both go in the body, which is sent as it is, so
+// the description is what tells the agent they exist.
+test('create_document tells the agent about Markdown and signer groups', () => {
+  const { description } = TOOLS.find((row) => row.name === 'create_document');
+  for (const option of ['markdown_text', 'signature_groups', 'order_group', 'signature_order_active', 'delete_signer_groups']) {
+    assert.ok(description.includes(option), option);
+  }
 });
 
 test('a GET is free and anything else asks first: names, marks and the example settings agree, tool by tool', async () => {
