@@ -54,6 +54,9 @@ test('the install buttons start this version for each environment, with no token
       `https://vscode.dev/redirect?url=vscode:mcp/install%3F${encodeURIComponent(JSON.stringify({ name: server, type: 'stdio', ...config }))}`,
     ];
   });
+  // And one button installs the whole plugin in VS Code, from this repository's marketplace.
+  const source = new URL(require('../package.json').repository.url.replace(/^git\+/, '')).pathname.replace(/^\/|\.git$/g, '');
+  expected.push(`https://vscode.dev/redirect?url=${encodeURIComponent(`vscode://chat-plugin/install?source=${encodeURIComponent(source)}&plugin=${name}`)}`);
   const found = [...readme.matchAll(/\((https:\/\/(?:cursor\.com\/install-mcp|vscode\.dev\/redirect)\?[^)\s]+)\)/g)].map((match) => match[1]);
   assert.deepEqual(found.sort(), expected.sort());
 });
@@ -237,6 +240,16 @@ test('the variable of the environment gives the key, before the Keychain', () =>
   const { keyFor } = require(SERVER);
   assert.equal(keyFor(ENVIRONMENTS.sandbox, { ZAPSIGN_SANDBOX_TOKEN: 'v-1' }, 'darwin', refuse), 'v-1');
   assert.equal(keyFor(ENVIRONMENTS.prod, { ZAPSIGN_PROD_TOKEN: 'v-2' }, 'linux', refuse), 'v-2');
+});
+
+test('a variable a client left unexpanded is not taken for the key: the Keychain is asked', () => {
+  const { keyFor } = require(SERVER);
+  for (const left of ['${ZAPSIGN_SANDBOX_TOKEN:-}', '${ZAPSIGN_SANDBOX_TOKEN}', '${}']) {
+    assert.equal(keyFor(ENVIRONMENTS.sandbox, { ZAPSIGN_SANDBOX_TOKEN: left }, 'darwin', () => 'from-keychain'), 'from-keychain', left);
+    assert.equal(keyFor(ENVIRONMENTS.sandbox, { ZAPSIGN_SANDBOX_TOKEN: left }, 'linux', refuse), '', left);
+  }
+  // A real key that merely holds the characters is a key.
+  assert.equal(keyFor(ENVIRONMENTS.sandbox, { ZAPSIGN_SANDBOX_TOKEN: 'k-${x}' }, 'darwin', refuse), 'k-${x}');
 });
 
 test('the variable of the other environment is never used', () => {
@@ -1399,4 +1412,24 @@ test('the Cursor example keeps reads in the project and denies the hosts the Cla
   assert.equal(cursor.readBoundary, 'workspace');
   assert.deepEqual(cursor.networkPolicy.deny, readJson('examples/claude-settings.json').sandbox.network.deniedDomains);
   assert.deepEqual(Object.keys(cursor).sort(), ['networkPolicy', 'readBoundary']);
+});
+
+// Cursor's plugin (.cursor-plugin/plugin.json) and VS Code's reading of this repository's plugin
+// start the servers from mcp.json at the root: the same servers as the Claude Code plugin, at this
+// version, with no token and no variable a client might not expand.
+test('the Cursor plugin and mcp.json start the Claude Code plugin\'s servers at this version, with no token', () => {
+  const pkg = require('../package.json');
+  const claudePlugin = readJson('.claude-plugin/plugin.json');
+  const cursorPlugin = readJson('.cursor-plugin/plugin.json');
+  const shared = readJson('mcp.json');
+  assert.equal(cursorPlugin.name, pkg.name);
+  assert.match(cursorPlugin.name, /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/);
+  assert.equal(cursorPlugin.version, pkg.version);
+  assert.equal(cursorPlugin.mcpServers, undefined, 'Cursor finds mcp.json at the root by itself');
+  assert.deepEqual(Object.keys(shared), ['mcpServers']);
+  assert.deepEqual(Object.keys(shared.mcpServers), Object.keys(claudePlugin.mcpServers));
+  for (const [name, spec] of Object.entries(shared.mcpServers)) {
+    assert.deepEqual(spec, { command: claudePlugin.mcpServers[name].command, args: claudePlugin.mcpServers[name].args }, name);
+  }
+  assert.doesNotMatch(JSON.stringify(shared), /TOKEN|\$\{/);
 });

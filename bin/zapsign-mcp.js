@@ -285,10 +285,13 @@ const keychainKey = (item) => execFileSync(
   'security', ['find-generic-password', '-s', item, '-a', os.userInfo().username, '-w'],
   { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
 );
+// A variable that a client passed on without expanding it (`${ZAPSIGN_SANDBOX_TOKEN:-}` left as
+// text, as a client that does not read Claude Code's plugin syntax may do) is not a key.
+const given = (value) => typeof value === 'string' && value !== '' && !/^\$\{[^}]*\}$/.test(value);
 // The key of an environment: its own variable when the client sets one, else, on macOS, its
 // Keychain item. Another environment's variable is never used.
 const keyFor = (settings, env = process.env, platform = process.platform, keychain = keychainKey) => {
-  if (env[settings.variable]) return env[settings.variable];
+  if (given(env[settings.variable])) return env[settings.variable];
   return platform === 'darwin' ? keychain(settings.keychain) : '';
 };
 

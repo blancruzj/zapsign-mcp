@@ -54,12 +54,21 @@ Pick one:
   `zapsign-mcp.js` can run from a Bash command; such a command stays in the sandbox of step 3, which keeps
   shell commands away from ZapSign's API (see [Limits](#limits)).
 - **From npm.** Nothing to download by hand: Claude Code starts the server with
-  `npx -y zapsign-mcp@1.0.3 <environment>`, which fetches that exact version the first time and reuses it
+  `npx -y zapsign-mcp@1.1.0 <environment>`, which fetches that exact version the first time and reuses it
   after that. The version is pinned on purpose: a new release runs only when you change the number.
   Every version on [npm](https://www.npmjs.com/package/zapsign-mcp) from 1.0.1 on is built from this
   repository by GitHub Actions and goes live only after its maintainer approves it with 2FA.
-- **In Cursor or VS Code.** One click with the buttons in [Other clients](#other-clients); each write asks
-  with a form.
+- **As a VS Code plugin** (both servers at once, like the Claude Code plugin):
+
+  [![Install the zapsign-mcp plugin in VS Code](https://img.shields.io/badge/VS_Code-Install_the_zapsign--mcp_plugin-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode%3A%2F%2Fchat-plugin%2Finstall%3Fsource%3Dblancruzj%252Fzapsign-mcp%26plugin%3Dzapsign-mcp)
+
+  VS Code reads this repository's plugin as it is (agent plugins, in preview): turn on
+  `chat.plugins.enabled` in its settings first. Each write asks with a form.
+- **As a Cursor plugin** (both servers at once). Once it is listed in
+  [Cursor's marketplace](https://cursor.com/marketplace), install it from there. Until then:
+  `git clone https://github.com/blancruzj/zapsign-mcp ~/.cursor/plugins/local/zapsign-mcp`, then run
+  **Developer: Reload Window**. Each write asks with a form.
+- **In Cursor or VS Code, one server at a time.** One click with the buttons in [Other clients](#other-clients).
 - **From source.** Clone the repository and start the server with Node; update it with `git pull`.
 
   ```sh
@@ -67,7 +76,7 @@ Pick one:
   ```
 
   Then, in the commands below, use `node ~/zapsign-mcp/bin/zapsign-mcp.js sandbox` in place of
-  `npx -y zapsign-mcp@1.0.3 sandbox`.
+  `npx -y zapsign-mcp@1.1.0 sandbox`.
 
 ## Setup
 
@@ -91,11 +100,11 @@ these names):
 
 ```sh
 # With the token in the Keychain (macOS)
-claude mcp add --scope user zapsign-sandbox -- npx -y zapsign-mcp@1.0.3 sandbox
-claude mcp add --scope user zapsign-prod -- npx -y zapsign-mcp@1.0.3 prod
+claude mcp add --scope user zapsign-sandbox -- npx -y zapsign-mcp@1.1.0 sandbox
+claude mcp add --scope user zapsign-prod -- npx -y zapsign-mcp@1.1.0 prod
 
 # With the token in a variable (any system). Claude Code keeps it in ~/.claude.json.
-claude mcp add --scope user zapsign-sandbox -e ZAPSIGN_SANDBOX_TOKEN=your-token -- npx -y zapsign-mcp@1.0.3 sandbox
+claude mcp add --scope user zapsign-sandbox -e ZAPSIGN_SANDBOX_TOKEN=your-token -- npx -y zapsign-mcp@1.1.0 sandbox
 ```
 
 Writes ask through a mark Claude Code honours (its MCP documentation, "Require approval for a specific
@@ -258,8 +267,8 @@ To add it to Cursor or VS Code in one click (each button adds one server, starte
 
 | | Sandbox | Production |
 | --- | --- | --- |
-| Cursor | [![Install zapsign-sandbox in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=zapsign-sandbox&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInphcHNpZ24tbWNwQDEuMC4zIiwic2FuZGJveCJdfQ%3D%3D) | [![Install zapsign-prod in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=zapsign-prod&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInphcHNpZ24tbWNwQDEuMC4zIiwicHJvZCJdfQ%3D%3D) |
-| VS Code | [![Install zapsign-sandbox in VS Code](https://img.shields.io/badge/VS_Code-Install_zapsign--sandbox-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode:mcp/install%3F%7B%22name%22%3A%22zapsign-sandbox%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22zapsign-mcp%401.0.3%22%2C%22sandbox%22%5D%7D) | [![Install zapsign-prod in VS Code](https://img.shields.io/badge/VS_Code-Install_zapsign--prod-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode:mcp/install%3F%7B%22name%22%3A%22zapsign-prod%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22zapsign-mcp%401.0.3%22%2C%22prod%22%5D%7D) |
+| Cursor | [![Install zapsign-sandbox in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=zapsign-sandbox&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInphcHNpZ24tbWNwQDEuMS4wIiwic2FuZGJveCJdfQ%3D%3D) | [![Install zapsign-prod in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=zapsign-prod&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInphcHNpZ24tbWNwQDEuMS4wIiwicHJvZCJdfQ%3D%3D) |
+| VS Code | [![Install zapsign-sandbox in VS Code](https://img.shields.io/badge/VS_Code-Install_zapsign--sandbox-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode:mcp/install%3F%7B%22name%22%3A%22zapsign-sandbox%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22zapsign-mcp%401.1.0%22%2C%22sandbox%22%5D%7D) | [![Install zapsign-prod in VS Code](https://img.shields.io/badge/VS_Code-Install_zapsign--prod-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode:mcp/install%3F%7B%22name%22%3A%22zapsign-prod%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22zapsign-mcp%401.1.0%22%2C%22prod%22%5D%7D) |
 
 - **The token.** The buttons put none in the client's settings. On macOS the server reads it from the
   Keychain ([step 1](#1-give-it-your-token)); elsewhere, add `ZAPSIGN_SANDBOX_TOKEN` or `ZAPSIGN_PROD_TOKEN`
@@ -295,10 +304,11 @@ server must have a tool for: the Postman collection's, and the ones only the doc
 ### Releasing
 
 1. In a pull request, set the new version in `package.json`, in `server.json` (twice), in
-   `.claude-plugin/plugin.json` (its `version` and both `npx` commands), in the README's `npx`
+   `.claude-plugin/plugin.json` (its `version` and both `npx` commands), in `.cursor-plugin/plugin.json`,
+   in `mcp.json` (both `npx` commands, which Cursor's and VS Code's plugins start), in the README's `npx`
    commands and in its install buttons (the failing test prints the links for the new version). The
    tests fail until all of them agree.
-2. Once it is merged, publish a GitHub release whose tag is `v` and that version, such as `v1.0.3`. The
+2. Once it is merged, publish a GitHub release whose tag is `v` and that version, such as `v1.1.0`. The
    plugin follows `main`, so its users can update to a version npm does not have yet: release and approve
    soon after the merge.
 3. The [`publish`](.github/workflows/publish.yml) workflow checks the tag against the version, runs the

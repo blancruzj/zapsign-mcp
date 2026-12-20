@@ -1,6 +1,6 @@
 {
   "name": "zapsign-mcp",
-  "version": "1.0.3",
+  "version": "1.1.0",
   "description": "ZapSign e-signature API for Claude Code: reads run freely, every write asks first, and the model sees a filtered copy of each answer.",
   "author": {
     "name": "Jorge Blancas"
@@ -18,7 +18,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "zapsign-mcp@1.0.3",
+        "zapsign-mcp@1.1.0",
         "sandbox"
       ],
       "env": {
@@ -29,7 +29,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "zapsign-mcp@1.0.3",
+        "zapsign-mcp@1.1.0",
         "prod"
       ],
       "env": {
