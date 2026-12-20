@@ -253,9 +253,9 @@ on the client:
 
 - **Claude Code** asks with its own prompt, because the write carries the `requiresUserInteraction` mark.
 - **A client that shows MCP forms (elicitation)**, such as Cursor and VS Code, gets a form from the server
-  before each write. It names the server, the tool and its arguments, and has one box, "Send … to ZapSign
-  (sandbox)". The write goes only if you tick the box and accept. Declining, closing the form, leaving it
-  unanswered for 10 minutes or cancelling the call sends nothing. The form comes from the server, so
+  before each write. It names the server, the tool and its arguments, and has one yes-or-no field, "Send … to ZapSign
+  (sandbox)", which starts at No (VS Code shows it as Yes/No, other clients as a box to tick). The write
+  goes only if you answer Yes and submit. No, declining, closing the form, leaving it unanswered for 10 minutes or cancelling the call sends nothing. The form comes from the server, so
   allowing the tool in the client ("Always allow", an allowlist) does not skip it. While the form waits, the
   server tells the client every 10 seconds that the call is alive, so it is not dropped after a minute.
 - **Any other client** is offered the reads only, and a write it calls anyway is refused.

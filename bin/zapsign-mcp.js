@@ -342,10 +342,10 @@ function createServer({
     const summary = tool.description.split(/(?<=\.)\s/)[0];
     toClient({
       jsonrpc: '2.0', id, method: 'elicitation/create', params: {
-        message: `${serverName} wants to send ${tool.name} to ZapSign (${environment})${settings.live ? ', on your production account' : ''}. ${summary}\n\n${shownArguments(args)}\n\nTick the box and accept to send it. Declining or closing this sends nothing.`,
+        message: `${serverName} wants to send ${tool.name} to ZapSign (${environment})${settings.live ? ', on your production account' : ''}. ${summary}\n\n${shownArguments(args)}\n\nAnswer Yes (or tick the box) and submit to send it. No, declining or closing this sends nothing.`,
         requestedSchema: {
           type: 'object',
-          properties: { confirm: { type: 'boolean', title: `Send ${tool.name} to ZapSign (${environment})`, description: 'Tick to send this call. Nothing is sent otherwise.' } },
+          properties: { confirm: { type: 'boolean', title: `Send ${tool.name} to ZapSign (${environment})`, description: 'Yes sends this call. No, or no answer, sends nothing.', default: false } },
           required: ['confirm'],
         },
       },

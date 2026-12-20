@@ -1209,6 +1209,9 @@ test('a write waits for its form: nothing leaves until the user ticks the box an
   assert.ok(form.params.message.includes(DOC_TOKEN));
   assert.deepEqual(form.params.requestedSchema.required, ['confirm']);
   assert.equal(form.params.requestedSchema.properties.confirm.type, 'boolean');
+  // A client that fills the field in for you (VS Code shows Yes/No) starts at No, so submitting
+  // the form unchanged sends nothing.
+  assert.equal(form.params.requestedSchema.properties.confirm.default, false);
   assert.equal(await answer(server, form, { action: 'accept', content: { confirm: true } }), null);
   const r = await pending;
   assert.equal(r.result.isError, undefined);
