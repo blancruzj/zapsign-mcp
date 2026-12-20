@@ -9,7 +9,8 @@ working with an AI agent without handing it your signers' personal data:
   `anthropic/requiresUserInteraction` mark, so Claude Code asks before every call in any permission mode.
   In Cursor, VS Code and any client that shows MCP forms (elicitation), the server sends a form before every
   write and sends nothing to ZapSign unless you tick its box and accept. Other clients get the reads only.
-- **Production is read-only.** The `prod` server offers no write tool at all; `sandbox` has them all.
+- **Two environments, the same tools.** `zapsign-sandbox` and `zapsign-prod` each have all 48. A write in
+  production asks like any other, and its form (outside Claude Code) says it acts on your production account.
 - **A copy before each change.** Before a write changes or deletes a document, its signer groups, a signer
   or a template, the server reads it as it stands and keeps that copy in your log. If the copy cannot be
   read or kept, nothing is sent.
@@ -143,7 +144,7 @@ Reads (run freely):
 | `get_background_check` | `GET /api/v1/checks/{check_id}/` |
 | `get_background_check_details` | `GET /api/v1/checks/{check_id}/details/` |
 
-Writes (sandbox only, and each call asks first):
+Writes (in both environments, and each call asks first):
 
 | Tool | Request |
 | --- | --- |
@@ -223,7 +224,7 @@ the sandbox's `denyRead` closes it to every program a shell command starts.
 
 ## Limits
 
-The filter and the read-only production server hold only while the agent goes through this server. With the
+The filter and the approval of each write hold only while the agent goes through this server. With the
 example settings, a shell command can neither read the log nor reach ZapSign's API (checked on macOS), and
 WebFetch cannot reach the API. They do not stop:
 
@@ -250,7 +251,8 @@ on the client:
   server tells the client every 10 seconds that the call is alive, so it is not dropped after a minute.
 - **Any other client** is offered the reads only, and a write it calls anyway is refused.
 
-Production stays read-only in every client.
+Both environments take writes, each with its approval; the form of a production write says it acts on your
+production account.
 
 To add it to Cursor or VS Code in one click (each button adds one server, started from npm at this version):
 
@@ -263,7 +265,7 @@ To add it to Cursor or VS Code in one click (each button adds one server, starte
   Keychain ([step 1](#1-give-it-your-token)); elsewhere, add `ZAPSIGN_SANDBOX_TOKEN` or `ZAPSIGN_PROD_TOKEN`
   to the server's `env` after installing.
 - **A mode that answers for you.** A client mode that answers questions on its own, such as VS Code's
-  Autopilot, may answer these forms too. Keep it off while you use the sandbox's writes.
+  Autopilot, may answer these forms too. Keep it off while you use the writes.
 - **The log.** These clients have no rule like those of [step 3](#3-add-the-permission-rules-and-the-sandbox).
   Keep their agent out of the log folder, where the answers are whole:
   - Cursor: copy [`examples/cursor-sandbox.json`](examples/cursor-sandbox.json) to `~/.cursor/sandbox.json`
@@ -274,10 +276,12 @@ To add it to Cursor or VS Code in one click (each button adds one server, starte
 
   Claude Code with the example settings is still the setup that closes it fully.
 
-## Production writes
+## A read-only production
 
-`prod` is read-only on purpose. To write in production, remove `readOnly: true` from `ENVIRONMENTS` in
-[`bin/zapsign-mcp.js`](bin/zapsign-mcp.js).
+Both servers take writes. To keep production to reads, add `readOnly: true` to `prod` in `ENVIRONMENTS` in
+[`bin/zapsign-mcp.js`](bin/zapsign-mcp.js) (running from source): the `prod` server then offers no write
+tool and refuses one if called. Or leave every write tool of `zapsign-prod` out of the `ask` rules and put
+them in `deny`.
 
 ## Development
 

@@ -20,7 +20,7 @@
         {
           "type": "positional",
           "valueHint": "environment",
-          "description": "The ZapSign environment: sandbox, or prod (read-only)",
+          "description": "The ZapSign environment: sandbox, or prod (your live account)",
           "isRequired": true,
           "default": "sandbox",
           "choices": ["sandbox", "prod"]

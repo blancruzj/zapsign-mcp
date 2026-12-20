@@ -843,21 +843,43 @@ for (const [name, args, expected] of WRITES) {
   });
 }
 
-// Production is read-only (readOnly in ENVIRONMENTS). When the flag goes, the case
-// "a write in production goes to the production host, with the production key" comes back.
-test('production offers Claude Code the reads alone, and a write called anyway reads no key and sends nothing', async () => {
+test('a write in production goes to the production host, with the production key', async () => {
   const seen = [];
   const server = await claude({
     environment: 'prod',
-    readKey: (item) => { seen.push(item); return 'k'; },
-    fetch: async (url, init) => { seen.push(`${init.method} ${url}`); return reply(200, {})(); },
+    readKey: (settings) => { seen.push(settings.keychain); return 'k-prod'; },
+    fetch: async (url, init) => { seen.push(`${init.method} ${url}`, init.headers.Authorization); return reply(200, { ok: true })(); },
   });
-  const { tools } = (await call(server, 'tools/list')).result;
-  assert.deepEqual(tools.map((listed) => listed.name).sort(), READS.map(([name]) => name).sort());
-  const r = await tool(server, 'delete_signer', { signer_token: DOC_TOKEN });
-  assert.equal(r.result.isError, true);
-  assert.match(r.result.content[0].text, /read-only/);
-  assert.deepEqual(seen, []);
+  assert.equal((await call(server, 'tools/list')).result.tools.length, TOOLS.length);
+  const r = await tool(server, 'reprocess_document', { doc_token: DOC_TOKEN, body: { send_webhook: true } });
+  assert.equal(r.result.isError, undefined);
+  assert.deepEqual(seen, ['zapsign-mcp-prod', `POST https://api.zapsign.com.br/api/v1/docs/${DOC_TOKEN}/reprocess-doc/`, 'Bearer k-prod']);
+});
+
+// An environment can be made read-only again with `readOnly: true` in ENVIRONMENTS.
+test('a read-only environment offers the reads alone, and a write called anyway reads no key and sends nothing', async () => {
+  ENVIRONMENTS.prod.readOnly = true;
+  try {
+    const seen = [];
+    const server = await claude({
+      environment: 'prod',
+      readKey: (item) => { seen.push(item); return 'k'; },
+      fetch: async (url, init) => { seen.push(`${init.method} ${url}`); return reply(200, {})(); },
+    });
+    const { tools } = (await call(server, 'tools/list')).result;
+    assert.deepEqual(tools.map((listed) => listed.name).sort(), READS.map(([name]) => name).sort());
+    const r = await tool(server, 'delete_signer', { signer_token: DOC_TOKEN });
+    assert.equal(r.result.isError, true);
+    assert.match(r.result.content[0].text, /read-only/);
+    assert.deepEqual(seen, []);
+  } finally {
+    delete ENVIRONMENTS.prod.readOnly;
+  }
+});
+
+test('only production is live, and no environment is read-only as published', () => {
+  assert.deepEqual(Object.entries(ENVIRONMENTS).map(([name, settings]) => [name, Boolean(settings.live), Boolean(settings.readOnly)]),
+    [['sandbox', false, false], ['prod', true, false]]);
 });
 
 test('a write is never sent twice: a redirect is an error', async () => {
@@ -1120,13 +1142,24 @@ const forms = (out) => out.filter((message) => message.method === 'elicitation/c
 const answer = (server, form, result) => server.handle({ jsonrpc: '2.0', id: form.id, result });
 const WRITE_NAMES = TOOLS.filter((row) => row.method !== 'GET').map((row) => row.name).sort();
 
-test('a client that can show a form is offered every write in sandbox, and still only the reads in prod', async () => {
-  const sandbox = await formClient();
-  const listed = (await call(sandbox.server, 'tools/list')).result.tools.map((row) => row.name);
-  assert.equal(listed.length, TOOLS.length);
-  const prod = await formClient({ environment: 'prod' });
-  const prodListed = (await call(prod.server, 'tools/list')).result.tools.map((row) => row.name);
-  assert.deepEqual(prodListed.sort(), READS.map(([name]) => name).sort());
+test('a client that can show a form is offered every write, in sandbox and in prod', async () => {
+  for (const environment of ['sandbox', 'prod']) {
+    const { server } = await formClient({ environment });
+    assert.equal((await call(server, 'tools/list')).result.tools.length, TOOLS.length, environment);
+  }
+});
+
+test('the form of a production write says it acts on the production account; sandbox\'s does not', async () => {
+  for (const [environment, live] of [['prod', true], ['sandbox', false]]) {
+    const { server, out } = await formClient({ environment });
+    const pending = tool(server, 'resend_notifications', { doc_token: DOC_TOKEN });
+    await settle();
+    const { message } = forms(out)[0].params;
+    assert.match(message, new RegExp(`to ZapSign \\(${environment}\\)`));
+    assert.equal(message.includes('on your production account'), live, environment);
+    await answer(server, forms(out)[0], { action: 'decline' });
+    await pending;
+  }
 });
 
 for (const [why, options] of [

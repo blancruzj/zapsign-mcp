@@ -16,8 +16,9 @@
 // and writes that copy to the log before the change leaves, so the change can be undone. When
 // that read fails, or the copy cannot be written, nothing is sent.
 //
-// The PROD environment is read-only (`readOnly` below): it offers no write tool at all and
-// refuses one if called. Sandbox keeps its writes. Remove the flag to write in production.
+// Both environments take writes, each approved by the user as above; a write in prod acts on
+// the real account, and its form says so. An environment given `readOnly: true` in ENVIRONMENTS
+// offers no write tool at all and refuses one if called.
 //
 // One process per environment. The host is fixed by the environment's name. The key is read
 // when a tool is called: from ZAPSIGN_SANDBOX_TOKEN or ZAPSIGN_PROD_TOKEN when the client sets
@@ -50,7 +51,7 @@ const ENVIRONMENTS = {
     host: 'https://sandbox.api.zapsign.com.br', variable: 'ZAPSIGN_SANDBOX_TOKEN', keychain: 'zapsign-mcp-sandbox', logDir: 'sandbox',
   },
   prod: {
-    host: 'https://api.zapsign.com.br', variable: 'ZAPSIGN_PROD_TOKEN', keychain: 'zapsign-mcp-prod', logDir: 'prod', readOnly: true,
+    host: 'https://api.zapsign.com.br', variable: 'ZAPSIGN_PROD_TOKEN', keychain: 'zapsign-mcp-prod', logDir: 'prod', live: true,
   },
 };
 // The log folder: in XDG_STATE_HOME when it is set to an absolute path, else in ~/.local/state.
@@ -318,7 +319,7 @@ function createServer({
   const asksFirst = () => client === 'claude-code';
   const confirmsInForm = () => !asksFirst() && showsForms && typeof toClient === 'function';
   // A write is offered only when this environment is not read-only and the user approves each
-  // such call: in Claude Code's prompt, or in this server's form. Prod is read-only.
+  // such call: in Claude Code's prompt, or in this server's form.
   const writesAllowed = () => !settings.readOnly && (asksFirst() || confirmsInForm());
 
   // Requests this server sends the client (elicitation/create), each waiting for its answer, and
@@ -338,7 +339,7 @@ function createServer({
     const summary = tool.description.split(/(?<=\.)\s/)[0];
     toClient({
       jsonrpc: '2.0', id, method: 'elicitation/create', params: {
-        message: `${serverName} wants to send ${tool.name} to ZapSign (${environment}). ${summary}\n\n${shownArguments(args)}\n\nTick the box and accept to send it. Declining or closing this sends nothing.`,
+        message: `${serverName} wants to send ${tool.name} to ZapSign (${environment})${settings.live ? ', on your production account' : ''}. ${summary}\n\n${shownArguments(args)}\n\nTick the box and accept to send it. Declining or closing this sends nothing.`,
         requestedSchema: {
           type: 'object',
           properties: { confirm: { type: 'boolean', title: `Send ${tool.name} to ZapSign (${environment})`, description: 'Tick to send this call. Nothing is sent otherwise.' } },
