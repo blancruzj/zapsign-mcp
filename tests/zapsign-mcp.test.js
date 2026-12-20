@@ -818,8 +818,15 @@ test('the cases below cover every tool that is not a read', () => {
     [...WRITES.map(([name]) => name), 'validate_pdf_signature'].sort());
 });
 
+// A write that keeps a copy first (`backup`) reads it with its get_ tool, by the same token, and
+// sends nothing else before the change.
+const backupOf = (name) => {
+  const { backup } = TOOLS.find((row) => row.name === name);
+  return backup ? TOOLS.find((row) => row.name === backup) : null;
+};
 for (const [name, args, expected] of WRITES) {
-  test(`${name} is one ${expected.replace(DOC_TOKEN, '{token}')}, with its body as it was given`, async () => {
+  const reader = backupOf(name);
+  test(`${name} is one ${expected.replace(DOC_TOKEN, '{token}')}${reader ? `, after ${reader.name}` : ''}, with its body as it was given`, async () => {
     const seen = [];
     const server = await claude({
       readKey: () => 'k',
@@ -828,7 +835,10 @@ for (const [name, args, expected] of WRITES) {
     const r = await tool(server, name, args);
     assert.equal(r.result.isError, undefined);
     const [method, route] = expected.split(' ');
-    assert.deepEqual(seen, [`${method} https://sandbox.api.zapsign.com.br${route}`, 'Bearer k', 'manual',
+    const first = reader
+      ? [`GET https://sandbox.api.zapsign.com.br${reader.template.replace(/\{\w+\}/g, DOC_TOKEN)}`, 'Bearer k', 'manual', undefined, undefined]
+      : [];
+    assert.deepEqual(seen, [...first, `${method} https://sandbox.api.zapsign.com.br${route}`, 'Bearer k', 'manual',
       args.body ? 'application/json' : undefined, args.body ? JSON.stringify(BODY) : undefined]);
   });
 }
@@ -852,7 +862,14 @@ test('production offers Claude Code the reads alone, and a write called anyway r
 
 test('a write is never sent twice: a redirect is an error', async () => {
   const asked = [];
-  const server = await claude({ readKey: () => 'k', fetch: async (url) => { asked.push(url); return redirect(`/api/v1/docs/${DOC_TOKEN}`)(); } });
+  const server = await claude({
+    readKey: () => 'k',
+    fetch: async (url, init) => {
+      if (init.method === 'GET') return reply(200, DOC)();   // the copy taken first
+      asked.push(url);
+      return redirect(`/api/v1/docs/${DOC_TOKEN}`)();
+    },
+  });
   const r = await tool(server, 'delete_document', { doc_token: DOC_TOKEN });
   assert.equal(r.result.isError, true);
   assert.equal(asked.length, 1);
@@ -877,7 +894,10 @@ for (const [why, name, args] of [
 }
 
 test('a write that ZapSign answers with nothing is reported by its status', async () => {
-  const server = await claude({ readKey: () => 'k', fetch: async () => new Response(null, { status: 204 }) });
+  const server = await claude({
+    readKey: () => 'k',
+    fetch: async (url, init) => (init.method === 'GET' ? reply(200, DOC)() : new Response(null, { status: 204 })),
+  });
   const r = await tool(server, 'delete_document', { doc_token: DOC_TOKEN });
   assert.equal(r.result.isError, undefined);
   assert.match(r.result.content[0].text, /204/);
@@ -947,4 +967,136 @@ test('a read that got no answer is simply an error: nothing is kept and nothing 
   assert.equal(r.result.isError, true);
   assert.doesNotMatch(r.result.content[0].text, /may have reached/);
   assert.deepEqual(fs.readdirSync(root), []);
+});
+
+// The copy kept before a change: what the write would change, read as it stands, in the log.
+const TEMPLATE = { token: DOC_TOKEN, name: 'NDA', lang: 'es', folder_path: '/contracts/' };
+const lines = (root) => logged(root).trim().split('\n').map((line) => JSON.parse(line));
+
+test('a backup is a read whose path the write can fill', () => {
+  for (const row of TOOLS.filter((candidate) => candidate.backup)) {
+    const reader = TOOLS.find((candidate) => candidate.name === row.backup);
+    assert.ok(reader && reader.method === 'GET', `${row.name} backs up with ${row.backup}, which is not a read`);
+    const names = (template) => [...template.matchAll(/\{(\w+)\}/g)].map((found) => found[1]);
+    assert.ok(names(reader.template).length > 0, `${reader.name} takes no token`);
+    for (const name of names(reader.template)) assert.ok(names(row.template).includes(name), `${row.name} cannot fill ${name} for ${reader.name}`);
+  }
+});
+
+test('documents, signer groups, signers and templates are backed up before they change or go', () => {
+  const expected = {
+    update_document: 'get_document', delete_document: 'get_document', delete_signer_groups: 'get_document',
+    update_signer: 'get_signer', delete_signer: 'get_signer', update_template: 'get_template', delete_template: 'get_template',
+  };
+  assert.deepEqual(Object.fromEntries(TOOLS.filter((row) => row.backup).map((row) => [row.name, row.backup])), expected);
+});
+
+test('a write that keeps a copy says so to the agent, and the others do not', async () => {
+  const { tools } = (await call(await claude(), 'tools/list')).result;
+  for (const listed of tools) {
+    const row = TOOLS.find((candidate) => candidate.name === listed.name);
+    assert.equal(listed.description.includes("The version before the change is kept in the user's log."), Boolean(row.backup), listed.name);
+  }
+});
+
+test('before a template changes it is read, and the copy goes to the log beside the change', async () => {
+  const root = temp('zs-');
+  const asked = [];
+  const server = await claude({
+    logRoot: root, readKey: () => 'k',
+    fetch: async (url, init) => { asked.push(`${init.method} ${url}`); return reply(200, init.method === 'GET' ? TEMPLATE : { ...TEMPLATE, name: 'NDA v2' })(); },
+  });
+  const r = await tool(server, 'update_template', { template_token: DOC_TOKEN, body: { name: 'NDA v2' } });
+  assert.equal(r.result.isError, undefined);
+  assert.deepEqual(asked, [
+    `GET https://sandbox.api.zapsign.com.br/api/v1/templates/${DOC_TOKEN}/`,
+    `PUT https://sandbox.api.zapsign.com.br/api/v1/templates/${DOC_TOKEN}/`,
+  ]);
+  // Two lines: the copy, written before the change left, and the change.
+  const [copy, change] = lines(root);
+  assert.equal(copy.tool, 'update_template');
+  assert.equal(copy.sent, false);
+  assert.equal(copy.status, null);
+  assert.deepEqual(copy.before, { tool: 'get_template', status: 200, response: TEMPLATE });
+  assert.equal(change.tool, 'update_template');
+  assert.equal(change.status, 200);
+  assert.equal(change.sent, undefined);
+  assert.deepEqual(change.response, { ...TEMPLATE, name: 'NDA v2' });
+  assert.deepEqual(change.before, copy.before);
+});
+
+test('the copy is in the log before the change is sent, in a line of its own', async () => {
+  const root = temp('zs-');
+  let atSend = null;
+  const server = await claude({
+    logRoot: root, readKey: () => 'k',
+    fetch: async (url, init) => {
+      if (init.method === 'GET') return reply(200, { token: DOC_TOKEN, name: 'Ana', status: 'new' })();
+      atSend = lines(root);   // what the log holds at the moment the change leaves
+      return reply(200, {})();
+    },
+  });
+  const r = await tool(server, 'delete_signer', { signer_token: DOC_TOKEN });
+  assert.equal(r.result.isError, undefined);
+  assert.equal(atSend.length, 1, 'the copy was not in the log when the change was sent');
+  assert.equal(atSend[0].tool, 'delete_signer');
+  assert.equal(atSend[0].sent, false);
+  assert.deepEqual(atSend[0].before, { tool: 'get_signer', status: 200, response: { token: DOC_TOKEN, name: 'Ana', status: 'new' } });
+  const after = lines(root);
+  assert.equal(after.length, 2);
+  assert.equal(after[1].status, 200);
+  assert.deepEqual(after[1].before, atSend[0].before);
+});
+
+test('the copy is taken whole: what the agent never sees is kept in it', async () => {
+  const root = temp('zs-');
+  const server = await claude({ logRoot: root, readKey: () => 'k', fetch: async (url, init) => reply(200, init.method === 'GET' ? DOC : {})() });
+  await tool(server, 'delete_document', { doc_token: DOC_TOKEN });
+  assert.deepEqual(lines(root)[0].before.response, DOC);
+});
+
+test('when the copy of what a write would change cannot be saved, nothing is sent', async () => {
+  // A file where the log's folder should be: the log cannot be written.
+  const blocked = path.join(temp('zs-nolog-'), 'a-file');
+  fs.writeFileSync(blocked, '');
+  const asked = [];
+  const server = await claude({
+    logRoot: blocked, readKey: () => 'k',
+    fetch: async (url, init) => { asked.push(init.method); return reply(200, TEMPLATE)(); },
+  });
+  const r = await tool(server, 'delete_template', { template_token: DOC_TOKEN });
+  assert.equal(r.result.isError, true);
+  assert.match(r.result.content[0].text, /could not be saved/);
+  assert.match(r.result.content[0].text, /nothing was sent/);
+  assert.deepEqual(asked, ['GET']);
+});
+
+for (const [why, answer] of [
+  ['ZapSign answers it with an error', reply(404, { detail: 'Not found.' })],
+  ['ZapSign answers it with something that is not JSON', reply(200, '<html></html>', 'text/html')],
+  ['ZapSign cannot be reached', async () => { throw new TypeError('fetch failed'); }],
+]) {
+  test(`when what a write would change cannot be read first, because ${why}, nothing is sent and nothing is kept`, async () => {
+    const root = temp('zs-');
+    const asked = [];
+    const server = await claude({ logRoot: root, readKey: () => 'k', fetch: async (url, init) => { asked.push(init.method); return answer(); } });
+    const r = await tool(server, 'update_document', { doc_token: DOC_TOKEN, body: { name: 'x' } });
+    assert.equal(r.result.isError, true);
+    assert.match(r.result.content[0].text, /could not be read first/);
+    assert.match(r.result.content[0].text, /nothing was sent/);
+    assert.deepEqual(asked, ['GET']);
+    assert.deepEqual(fs.readdirSync(root), []);
+  });
+}
+
+// Glama lists the server from GitHub; glama.json tells it who maintains it, so the listing can
+// be claimed by that GitHub account.
+test('glama.json names as maintainer the owner of the repository', () => {
+  const glama = readJson('glama.json');
+  assert.equal(glama.$schema, 'https://glama.ai/mcp/schemas/server.json');
+  assert.deepEqual(glama.maintainers, [require('../package.json').repository.url.split('/')[3]]);
+});
+
+test('the README points to truora-mcp, the server for Truora', () => {
+  assert.ok(fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8').includes('(https://github.com/blancruzj/truora-mcp)'));
 });

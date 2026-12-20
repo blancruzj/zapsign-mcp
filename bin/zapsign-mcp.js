@@ -9,6 +9,11 @@
 // verb (create_, add_, update_, delete_…), so that a settings file can ask per verb too
 // (examples/claude-settings.json).
 //
+// Before a tool changes or deletes a document, its signer groups, a signer or a template
+// (`backup` in TOOLS), the server reads it as it stands, with the get_ tool of the same token,
+// and writes that copy to the log before the change leaves, so the change can be undone. When
+// that read fails, or the copy cannot be written, nothing is sent.
+//
 // The PROD environment is read-only (`readOnly` below): it offers no write tool at all and
 // refuses one if called. Sandbox keeps its writes. Remove the flag to write in production.
 //
@@ -136,13 +141,13 @@ const TOOLS = [
   write('resend_notifications', 'POST', '/api/v1/docs/{doc_token}/resend-notifications-bulk/',
     'Sends the signing notification again to every signer of a document who has not signed.', NO_BODY),
   write('update_document', 'PUT', '/api/v1/docs/{doc_token}/',
-    'Changes a document that is still pending: its name, signing deadline, folder, or the names of its extra documents. Body: name, date_limit_to_sign (YYYY-MM-DD), folder_path or folder_token, extra_docs[] of { token, name }.'),
+    'Changes a document that is still pending: its name, signing deadline, folder, or the names of its extra documents. Body: name, date_limit_to_sign (YYYY-MM-DD), folder_path or folder_token, extra_docs[] of { token, name }.', { backup: 'get_document' }),
   write('reprocess_document', 'POST', '/api/v1/docs/{doc_token}/reprocess-doc/',
     "Sends a document's webhook again, makes its signed PDF again, or both. It runs in the background: check the document a few minutes later. Body: send_webhook, resign_doc; both default to false, so an empty body does nothing."),
   write('delete_document', 'DELETE', '/api/v1/docs/{doc_token}/',
-    'Deletes a document, with its signers. It cannot be undone.', { ...NO_BODY, destructive: true }),
+    'Deletes a document, with its signers. It cannot be undone.', { ...NO_BODY, destructive: true, backup: 'get_document' }),
   write('delete_signer_groups', 'DELETE', '/api/v1/signature-group/{doc_token}/',
-    'Removes the signer groups of a document: its signers go back to how they were before they were grouped.', { ...NO_BODY, destructive: true }),
+    'Removes the signer groups of a document: its signers go back to how they were before they were grouped.', { ...NO_BODY, destructive: true, backup: 'get_document' }),
   write('reject_document', 'POST', '/api/v1/refuse/',
     'Cancels a document: it can no longer be signed. Body: doc_token, rejected_reason, notify_signer.', { destructive: true }),
   write('reject_document_by_user', 'POST', '/api/v1/refuse/by-user/',
@@ -158,19 +163,19 @@ const TOOLS = [
   write('add_signer', 'POST', '/api/v1/docs/{doc_token}/add-signer/',
     'Adds a signer to a document. Body: name and the signer options of the API (email, phone, auth_mode, order_group).'),
   write('update_signer', 'POST', '/api/v1/signers/{signer_token}/',
-    'Changes a signer who has not signed yet. Body: the fields to change.'),
+    'Changes a signer who has not signed yet. Body: the fields to change.', { backup: 'get_signer' }),
   write('delete_signer', 'DELETE', '/api/v1/signer/{signer_token}/remove/',
-    'Removes a signer who has not signed yet. It cannot be undone.', { ...NO_BODY, destructive: true }),
+    'Removes a signer who has not signed yet. It cannot be undone.', { ...NO_BODY, destructive: true, backup: 'get_signer' }),
   write('reset_signer_validation_attempts', 'PUT', '/api/v1/reset-auth-attempts/{signer_token}/',
     'Lets a signer who failed their validations (selfie, document photo) try again.', NO_BODY),
   write('create_template', 'POST', '/api/v1/templates/create',
     'Creates a template from a DOCX. Body: name, docx_url or base64_docx, lang, observers, first_signer, folder_path, redirect_link.'),
   write('update_template', 'PUT', '/api/v1/templates/{template_token}/',
-    'Changes a template. Body: name, lang, observers, first_signer, folder_path, redirect_link.'),
+    'Changes a template. Body: name, lang, observers, first_signer, folder_path, redirect_link.', { backup: 'get_template' }),
   write('update_template_form', 'POST', '/api/v1/templates/update-form/',
     'Sets the form a template asks its signer to fill. Body: template_id, inputs[], custom_intro, youtube_video_code.'),
   write('delete_template', 'DELETE', '/api/v1/templates/{template_token}/',
-    'Deletes a template. It cannot be undone.', { ...NO_BODY, destructive: true }),
+    'Deletes a template. It cannot be undone.', { ...NO_BODY, destructive: true, backup: 'get_template' }),
   write('create_webhook', 'POST', '/api/v1/user/company/webhook/',
     'Registers a webhook and saves the id it returns to the webhook registry kept for the user, since ZapSign has no request that lists webhooks and the id is the only way to delete one later. Body: url, type, and optionally doc_token and headers[].'),
   write('delete_webhook', 'DELETE', '/api/v1/user/company/webhook/delete/',
@@ -203,11 +208,17 @@ function properties(tool) {
 }
 const required = (tool) => [...pathNames(tool), ...(tool.upload ? ['file_path'] : []), ...(tool.body === 'required' ? ['body'] : [])];
 
+// A write's description ends saying that a copy is kept, when one is, and that it asks first.
+const BACKUP_NOTE = "The version before the change is kept in the user's log.";
+const describe = (tool) => {
+  if (reads(tool)) return tool.description;
+  return [tool.description, ...(tool.backup ? [BACKUP_NOTE] : []), 'Runs only after the user approves the call.'].join(' ');
+};
 // What a client is told about a tool. A tool that is not a read carries the mark that makes
 // Claude Code ask on every call, whatever its permission mode.
 const definition = (tool) => ({
   name: tool.name,
-  description: reads(tool) ? tool.description : `${tool.description} Runs only after the user approves the call.`,
+  description: describe(tool),
   inputSchema: { type: 'object', properties: properties(tool), required: required(tool), additionalProperties: false },
   annotations: reads(tool) ? { readOnlyHint: true } : { readOnlyHint: false, destructiveHint: Boolean(tool.destructive) },
   ...(reads(tool) ? {} : { _meta: { 'anthropic/requiresUserInteraction': true } }),
@@ -309,7 +320,9 @@ function createServer({ environment, fetch, readKey, logRoot, now }) {
   }
 
   // The full answer, for the user: one line per call in the day's file of this environment.
-  function record(tool, args, status, response) {
+  // `extra` adds fields to the line: the copy taken before a change (`before`), and `sent: false`
+  // on the line that holds that copy alone, written before the change leaves.
+  function record(tool, args, status, response, extra = {}) {
     const at = now();
     const dir = path.join(logRoot, settings.logDir);
     const file = path.join(dir, `${at.toISOString().slice(0, 10)}.jsonl`);
@@ -317,14 +330,15 @@ function createServer({ environment, fetch, readKey, logRoot, now }) {
     try {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       fs.chmodSync(dir, 0o700);
-      fs.appendFileSync(file, `${JSON.stringify({ time: at.toISOString(), id, tool, arguments: args, status, response })}\n`, { mode: 0o600 });
+      fs.appendFileSync(file, `${JSON.stringify({ time: at.toISOString(), id, tool, arguments: args, status, response, ...extra })}\n`, { mode: 0o600 });
       const oldest = new Date(at.getTime() - LOG_DAYS * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
       for (const name of fs.readdirSync(dir)) {
         if (/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name) && name.slice(0, 10) < oldest) fs.unlinkSync(path.join(dir, name));
       }
-      return `Fields marked [hidden] are not shown here. The full answer is kept in the user's log, entry ${id}.`;
+      return { id, note: `Fields marked [hidden] are not shown here. The full answer is kept in the user's log, entry ${id}.` };
     } catch (error) {
-      return `Fields marked [hidden] are not shown here. The full answer could not be saved to the user's log (${error.code || error.name}).`;
+      const why = error.code || error.name;
+      return { id: null, why, note: `Fields marked [hidden] are not shown here. The full answer could not be saved to the user's log (${why}).` };
     }
   }
 
@@ -384,6 +398,37 @@ function createServer({ environment, fetch, readKey, logRoot, now }) {
     // key is long; a short one would only chop ordinary words.
     const withoutKey = (text) => (key.length < 8 ? text : text.split(key).join('[key]'));
 
+    // A change to a document, its groups, a signer or a template waits for a copy of how it
+    // stands now, kept in a line of its own before the change leaves. Kept only with the result,
+    // it would be lost exactly when the log cannot be written, with the change already made.
+    let before;
+    if (tool.backup) {
+      const reader = TOOLS.find((candidate) => candidate.name === tool.backup);
+      const readRoute = reader.template.replace(/\{(\w+)\}/g, (_, name) => encodeURIComponent(args[name]));
+      let copy;
+      try {
+        const response = await send('GET', `${settings.host}${readRoute}`, key);
+        copy = { status: response.status, text: withoutKey(await response.text()) };
+      } catch (error) {
+        return failure(`${tool.name}: what it would change could not be read first (${withoutKey(error.message)}), so nothing was sent.`);
+      }
+      let response;
+      try {
+        response = JSON.parse(copy.text);
+      } catch {
+        response = undefined;
+      }
+      if (!(copy.status >= 200 && copy.status < 300) || response === undefined) {
+        return failure(`${tool.name}: what it would change could not be read first (ZapSign answered ${copy.status}${response === undefined ? ', not JSON,' : ''} to ${reader.name}), so nothing was sent.`);
+      }
+      before = { tool: reader.name, status: copy.status, response };
+      const copyKept = record(tool.name, args, null, null, { before, sent: false });
+      if (copyKept.id === null) {
+        return failure(`${tool.name}: the copy of what it would change could not be saved to the user's log (${copyKept.why}), so nothing was sent.`);
+      }
+    }
+    const extra = before ? { before } : {};
+
     let status;
     let text;
     try {
@@ -395,30 +440,30 @@ function createServer({ environment, fetch, readKey, logRoot, now }) {
       if (reads(tool)) return failure(`ZapSign (${environment}) could not be asked: ${why}`);
       // A write that got no answer may already have left: it is kept, so nobody sends it
       // again without looking first.
-      const kept = record(tool.name, args, null, why);
-      return failure(`${tool.name} got no answer from ZapSign (${environment}): ${why}. It may have reached ZapSign all the same: check with a read before sending it again.\n\n${kept}`);
+      const kept = record(tool.name, args, null, why, extra);
+      return failure(`${tool.name} got no answer from ZapSign (${environment}): ${why}. It may have reached ZapSign all the same: check with a read before sending it again.\n\n${kept.note}`);
     }
     const fine = status >= 200 && status < 300;
     if (text.trim() === '') {
-      const kept = record(tool.name, args, status, null);
-      const said = `ZapSign (${environment}) answered ${status} with no content.\n\n${kept}`;
+      const kept = record(tool.name, args, status, null, extra);
+      const said = `ZapSign (${environment}) answered ${status} with no content.\n\n${kept.note}`;
       return fine ? { content: [{ type: 'text', text: said }] } : failure(said);
     }
     let body;
     try {
       body = JSON.parse(text);
     } catch {
-      const kept = record(tool.name, args, status, text);
+      const kept = record(tool.name, args, status, text, extra);
       // A CSV is the answer of a tool that asks for one: its documented columns are shown.
-      if (tool.csv && fine) return { content: [{ type: 'text', text: `${filterCsv(text)}\n\n${kept}` }] };
+      if (tool.csv && fine) return { content: [{ type: 'text', text: `${filterCsv(text)}\n\n${kept.note}` }] };
       // Any other text is not shown. A 2xx still means it was done: a write is not to be sent again.
-      const said = `ZapSign (${environment}) answered ${status} with something that is not JSON.\n\n${kept}`;
+      const said = `ZapSign (${environment}) answered ${status} with something that is not JSON.\n\n${kept.note}`;
       return fine ? { content: [{ type: 'text', text: said }] } : failure(said);
     }
-    const kept = record(tool.name, args, status, body);
-    if (!fine) return failure(`ZapSign (${environment}) answered ${status}: ${JSON.stringify(filter(body, { error: true }))}\n\n${kept}`);
+    const kept = record(tool.name, args, status, body, extra);
+    if (!fine) return failure(`ZapSign (${environment}) answered ${status}: ${JSON.stringify(filter(body, { error: true }))}\n\n${kept.note}`);
     const note = tool.name === 'create_webhook' ? rememberWebhook(body) : '';
-    return { content: [{ type: 'text', text: `${JSON.stringify(filter(body), null, 2)}${note}\n\n${kept}` }] };
+    return { content: [{ type: 'text', text: `${JSON.stringify(filter(body), null, 2)}${note}\n\n${kept.note}` }] };
   }
 
   const methods = {

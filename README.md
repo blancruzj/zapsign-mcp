@@ -9,11 +9,19 @@ working with an AI agent without handing it your signers' personal data:
   `anthropic/requiresUserInteraction` mark, so Claude Code asks before every call in any permission mode.
   Other clients are offered the reads only.
 - **Production is read-only.** The `prod` server offers no write tool at all; `sandbox` has them all.
+- **A copy before each change.** Before a write changes or deletes a document, its signer groups, a signer
+  or a template, the server reads it as it stands and keeps that copy in your log. If the copy cannot be
+  read or kept, nothing is sent.
 - **The model sees a filtered copy of each answer.** Names, emails, document numbers, states and dates
   pass; CPF, CNPJ, RFC, CURP, dates of birth, photos, signing links, IP addresses, location, phone fields,
   form answers and background-check findings are hidden.
 - **You keep the whole answer** in a local log; the agent gets the entry's id, never where the log is.
 - **No dependencies.** One Node file speaks MCP over stdio; nothing to build or install.
+
+**Also for Truora.** [truora-mcp](https://github.com/blancruzj/truora-mcp) brings Truora's API (Digital
+Identity flows, background checks, WhatsApp, rules and webhooks) to your agent the same way: reads run freely,
+writes stay off until you turn them on and then ask every time, the model sees a filtered copy and you keep the
+whole answer. Both can be added to the same Claude Code.
 
 This project is not affiliated with ZapSign. ZapSign publishes its own official MCP server as
 [mcp-server-zapsign](https://www.npmjs.com/package/mcp-server-zapsign).
@@ -201,6 +209,8 @@ Every call is kept whole, with its arguments and ZapSign's full answer, in
 `$XDG_STATE_HOME/zapsign-mcp/` (by default `~/.local/state/zapsign-mcp/`), in `sandbox/` and `prod/`:
 
 - one JSON line per call, one file per day, kept for 30 days;
+- the copy taken before a change is a line of its own (`"sent": false`, the copy in `before`), written
+  before the change is sent; the line of the change carries the same `before`;
 - folders `0700`, files `0600`;
 - `webhooks.jsonl` keeps the id of every webhook created, and is never pruned: ZapSign has no request that
   lists webhooks, and the id is the only way to delete one.
