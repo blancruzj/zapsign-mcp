@@ -1,6 +1,6 @@
 {
   "name": "zapsign-mcp",
-  "version": "1.0.3",
+  "version": "1.1.0",
   "mcpName": "io.github.blancruzj/zapsign-mcp",
   "description": "An MCP server for ZapSign's API: reads run freely, every write asks first, and the model sees a filtered copy of each answer.",
   "license": "MIT",

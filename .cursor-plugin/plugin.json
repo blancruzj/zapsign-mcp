@@ -1,0 +1,16 @@
+{
+  "name": "zapsign-mcp",
+  "version": "1.1.0",
+  "description": "ZapSign e-signature API for your agent: reads run freely, every write asks first in a form, and the model sees a filtered copy of each answer.",
+  "author": {
+    "name": "Jorge Blancas"
+  },
+  "homepage": "https://github.com/blancruzj/zapsign-mcp",
+  "repository": "https://github.com/blancruzj/zapsign-mcp",
+  "license": "MIT",
+  "keywords": [
+    "zapsign",
+    "e-signature",
+    "mcp"
+  ]
+}

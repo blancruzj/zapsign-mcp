@@ -1,0 +1,9 @@
+{
+  "readBoundary": "workspace",
+  "networkPolicy": {
+    "deny": [
+      "api.zapsign.com.br",
+      "sandbox.api.zapsign.com.br"
+    ]
+  }
+}

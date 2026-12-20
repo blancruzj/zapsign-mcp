@@ -39,6 +39,28 @@ test('every version the README pins is the package\'s', () => {
   assert.deepEqual([...new Set(pinned)], [version]);
 });
 
+// The README's one-click buttons for Cursor and VS Code carry the npx command inside the link,
+// base64 for Cursor and URL-encoded for VS Code, where the test above cannot read the version.
+// They start this version for each environment and carry no token. On a release this fails and
+// prints the links for the new version.
+test('the install buttons start this version for each environment, with no token in the link', () => {
+  const { name, version } = require('../package.json');
+  const readme = fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
+  const expected = Object.keys(ENVIRONMENTS).flatMap((environment) => {
+    const server = `zapsign-${environment}`;
+    const config = { command: 'npx', args: ['-y', `${name}@${version}`, environment] };
+    return [
+      `https://cursor.com/install-mcp?name=${server}&config=${encodeURIComponent(Buffer.from(JSON.stringify(config)).toString('base64'))}`,
+      `https://vscode.dev/redirect?url=vscode:mcp/install%3F${encodeURIComponent(JSON.stringify({ name: server, type: 'stdio', ...config }))}`,
+    ];
+  });
+  // And one button installs the whole plugin in VS Code, from this repository's marketplace.
+  const source = new URL(require('../package.json').repository.url.replace(/^git\+/, '')).pathname.replace(/^\/|\.git$/g, '');
+  expected.push(`https://vscode.dev/redirect?url=${encodeURIComponent(`vscode://chat-plugin/install?source=${encodeURIComponent(source)}&plugin=${name}`)}`);
+  const found = [...readme.matchAll(/\((https:\/\/(?:cursor\.com\/install-mcp|vscode\.dev\/redirect)\?[^)\s]+)\)/g)].map((match) => match[1]);
+  assert.deepEqual(found.sort(), expected.sort());
+});
+
 test('a protocol version it does not know is answered with the newest it knows', async () => {
   const r = await call(quiet(), 'initialize', { protocolVersion: '1999-01-01', capabilities: {} });
   assert.equal(r.result.protocolVersion, '2025-06-18');
@@ -218,6 +240,16 @@ test('the variable of the environment gives the key, before the Keychain', () =>
   const { keyFor } = require(SERVER);
   assert.equal(keyFor(ENVIRONMENTS.sandbox, { ZAPSIGN_SANDBOX_TOKEN: 'v-1' }, 'darwin', refuse), 'v-1');
   assert.equal(keyFor(ENVIRONMENTS.prod, { ZAPSIGN_PROD_TOKEN: 'v-2' }, 'linux', refuse), 'v-2');
+});
+
+test('a variable a client left unexpanded is not taken for the key: the Keychain is asked', () => {
+  const { keyFor } = require(SERVER);
+  for (const left of ['${ZAPSIGN_SANDBOX_TOKEN:-}', '${ZAPSIGN_SANDBOX_TOKEN}', '${}']) {
+    assert.equal(keyFor(ENVIRONMENTS.sandbox, { ZAPSIGN_SANDBOX_TOKEN: left }, 'darwin', () => 'from-keychain'), 'from-keychain', left);
+    assert.equal(keyFor(ENVIRONMENTS.sandbox, { ZAPSIGN_SANDBOX_TOKEN: left }, 'linux', refuse), '', left);
+  }
+  // A real key that merely holds the characters is a key.
+  assert.equal(keyFor(ENVIRONMENTS.sandbox, { ZAPSIGN_SANDBOX_TOKEN: 'k-${x}' }, 'darwin', refuse), 'k-${x}');
 });
 
 test('the variable of the other environment is never used', () => {
@@ -709,9 +741,19 @@ test('every request of the collection and of the documentation has a tool, and e
   const served = new Set(TOOLS.map((row) => `${row.method} ${row.template}`));
   const wanted = new Set([...COLLECTION, ...DOCUMENTED].map((request) => `${request.method} ${request.served || request.path}`));
   assert.equal(COLLECTION.length, 37);
-  assert.equal(DOCUMENTED.length, 13);
+  assert.equal(DOCUMENTED.length, 14);
   assert.deepEqual([...wanted].filter((request) => !served.has(request)), []);
   assert.deepEqual([...served].filter((request) => !wanted.has(request)), []);
+});
+
+// The documentation's ways into create_document that the collection does not show: a document
+// written in Markdown, and signers in groups. Both go in the body, which is sent as it is, so
+// the description is what tells the agent they exist.
+test('create_document tells the agent about Markdown and signer groups', () => {
+  const { description } = TOOLS.find((row) => row.name === 'create_document');
+  for (const option of ['markdown_text', 'signature_groups', 'order_group', 'signature_order_active', 'delete_signer_groups']) {
+    assert.ok(description.includes(option), option);
+  }
 });
 
 test('a GET is free and anything else asks first: names, marks and the example settings agree, tool by tool', async () => {
@@ -789,8 +831,15 @@ test('the cases below cover every tool that is not a read', () => {
     [...WRITES.map(([name]) => name), 'validate_pdf_signature'].sort());
 });
 
+// A write that keeps a copy first (`backup`) reads it with its get_ tool, by the same token, and
+// sends nothing else before the change.
+const backupOf = (name) => {
+  const { backup } = TOOLS.find((row) => row.name === name);
+  return backup ? TOOLS.find((row) => row.name === backup) : null;
+};
 for (const [name, args, expected] of WRITES) {
-  test(`${name} is one ${expected.replace(DOC_TOKEN, '{token}')}, with its body as it was given`, async () => {
+  const reader = backupOf(name);
+  test(`${name} is one ${expected.replace(DOC_TOKEN, '{token}')}${reader ? `, after ${reader.name}` : ''}, with its body as it was given`, async () => {
     const seen = [];
     const server = await claude({
       readKey: () => 'k',
@@ -799,31 +848,63 @@ for (const [name, args, expected] of WRITES) {
     const r = await tool(server, name, args);
     assert.equal(r.result.isError, undefined);
     const [method, route] = expected.split(' ');
-    assert.deepEqual(seen, [`${method} https://sandbox.api.zapsign.com.br${route}`, 'Bearer k', 'manual',
+    const first = reader
+      ? [`GET https://sandbox.api.zapsign.com.br${reader.template.replace(/\{\w+\}/g, DOC_TOKEN)}`, 'Bearer k', 'manual', undefined, undefined]
+      : [];
+    assert.deepEqual(seen, [...first, `${method} https://sandbox.api.zapsign.com.br${route}`, 'Bearer k', 'manual',
       args.body ? 'application/json' : undefined, args.body ? JSON.stringify(BODY) : undefined]);
   });
 }
 
-// Production is read-only (readOnly in ENVIRONMENTS). When the flag goes, the case
-// "a write in production goes to the production host, with the production key" comes back.
-test('production offers Claude Code the reads alone, and a write called anyway reads no key and sends nothing', async () => {
+test('a write in production goes to the production host, with the production key', async () => {
   const seen = [];
   const server = await claude({
     environment: 'prod',
-    readKey: (item) => { seen.push(item); return 'k'; },
-    fetch: async (url, init) => { seen.push(`${init.method} ${url}`); return reply(200, {})(); },
+    readKey: (settings) => { seen.push(settings.keychain); return 'k-prod'; },
+    fetch: async (url, init) => { seen.push(`${init.method} ${url}`, init.headers.Authorization); return reply(200, { ok: true })(); },
   });
-  const { tools } = (await call(server, 'tools/list')).result;
-  assert.deepEqual(tools.map((listed) => listed.name).sort(), READS.map(([name]) => name).sort());
-  const r = await tool(server, 'delete_signer', { signer_token: DOC_TOKEN });
-  assert.equal(r.result.isError, true);
-  assert.match(r.result.content[0].text, /read-only/);
-  assert.deepEqual(seen, []);
+  assert.equal((await call(server, 'tools/list')).result.tools.length, TOOLS.length);
+  const r = await tool(server, 'reprocess_document', { doc_token: DOC_TOKEN, body: { send_webhook: true } });
+  assert.equal(r.result.isError, undefined);
+  assert.deepEqual(seen, ['zapsign-mcp-prod', `POST https://api.zapsign.com.br/api/v1/docs/${DOC_TOKEN}/reprocess-doc/`, 'Bearer k-prod']);
+});
+
+// An environment can be made read-only again with `readOnly: true` in ENVIRONMENTS.
+test('a read-only environment offers the reads alone, and a write called anyway reads no key and sends nothing', async () => {
+  ENVIRONMENTS.prod.readOnly = true;
+  try {
+    const seen = [];
+    const server = await claude({
+      environment: 'prod',
+      readKey: (item) => { seen.push(item); return 'k'; },
+      fetch: async (url, init) => { seen.push(`${init.method} ${url}`); return reply(200, {})(); },
+    });
+    const { tools } = (await call(server, 'tools/list')).result;
+    assert.deepEqual(tools.map((listed) => listed.name).sort(), READS.map(([name]) => name).sort());
+    const r = await tool(server, 'delete_signer', { signer_token: DOC_TOKEN });
+    assert.equal(r.result.isError, true);
+    assert.match(r.result.content[0].text, /read-only/);
+    assert.deepEqual(seen, []);
+  } finally {
+    delete ENVIRONMENTS.prod.readOnly;
+  }
+});
+
+test('only production is live, and no environment is read-only as published', () => {
+  assert.deepEqual(Object.entries(ENVIRONMENTS).map(([name, settings]) => [name, Boolean(settings.live), Boolean(settings.readOnly)]),
+    [['sandbox', false, false], ['prod', true, false]]);
 });
 
 test('a write is never sent twice: a redirect is an error', async () => {
   const asked = [];
-  const server = await claude({ readKey: () => 'k', fetch: async (url) => { asked.push(url); return redirect(`/api/v1/docs/${DOC_TOKEN}`)(); } });
+  const server = await claude({
+    readKey: () => 'k',
+    fetch: async (url, init) => {
+      if (init.method === 'GET') return reply(200, DOC)();   // the copy taken first
+      asked.push(url);
+      return redirect(`/api/v1/docs/${DOC_TOKEN}`)();
+    },
+  });
   const r = await tool(server, 'delete_document', { doc_token: DOC_TOKEN });
   assert.equal(r.result.isError, true);
   assert.equal(asked.length, 1);
@@ -848,7 +929,10 @@ for (const [why, name, args] of [
 }
 
 test('a write that ZapSign answers with nothing is reported by its status', async () => {
-  const server = await claude({ readKey: () => 'k', fetch: async () => new Response(null, { status: 204 }) });
+  const server = await claude({
+    readKey: () => 'k',
+    fetch: async (url, init) => (init.method === 'GET' ? reply(200, DOC)() : new Response(null, { status: 204 })),
+  });
   const r = await tool(server, 'delete_document', { doc_token: DOC_TOKEN });
   assert.equal(r.result.isError, undefined);
   assert.match(r.result.content[0].text, /204/);
@@ -918,4 +1002,437 @@ test('a read that got no answer is simply an error: nothing is kept and nothing 
   assert.equal(r.result.isError, true);
   assert.doesNotMatch(r.result.content[0].text, /may have reached/);
   assert.deepEqual(fs.readdirSync(root), []);
+});
+
+// The copy kept before a change: what the write would change, read as it stands, in the log.
+const TEMPLATE = { token: DOC_TOKEN, name: 'NDA', lang: 'es', folder_path: '/contracts/' };
+const lines = (root) => logged(root).trim().split('\n').map((line) => JSON.parse(line));
+
+test('a backup is a read whose path the write can fill', () => {
+  for (const row of TOOLS.filter((candidate) => candidate.backup)) {
+    const reader = TOOLS.find((candidate) => candidate.name === row.backup);
+    assert.ok(reader && reader.method === 'GET', `${row.name} backs up with ${row.backup}, which is not a read`);
+    const names = (template) => [...template.matchAll(/\{(\w+)\}/g)].map((found) => found[1]);
+    assert.ok(names(reader.template).length > 0, `${reader.name} takes no token`);
+    for (const name of names(reader.template)) assert.ok(names(row.template).includes(name), `${row.name} cannot fill ${name} for ${reader.name}`);
+  }
+});
+
+test('documents, signer groups, signers and templates are backed up before they change or go', () => {
+  const expected = {
+    update_document: 'get_document', delete_document: 'get_document', delete_signer_groups: 'get_document',
+    update_signer: 'get_signer', delete_signer: 'get_signer', update_template: 'get_template', delete_template: 'get_template',
+  };
+  assert.deepEqual(Object.fromEntries(TOOLS.filter((row) => row.backup).map((row) => [row.name, row.backup])), expected);
+});
+
+test('a write that keeps a copy says so to the agent, and the others do not', async () => {
+  const { tools } = (await call(await claude(), 'tools/list')).result;
+  for (const listed of tools) {
+    const row = TOOLS.find((candidate) => candidate.name === listed.name);
+    assert.equal(listed.description.includes("The version before the change is kept in the user's log."), Boolean(row.backup), listed.name);
+  }
+});
+
+test('before a template changes it is read, and the copy goes to the log beside the change', async () => {
+  const root = temp('zs-');
+  const asked = [];
+  const server = await claude({
+    logRoot: root, readKey: () => 'k',
+    fetch: async (url, init) => { asked.push(`${init.method} ${url}`); return reply(200, init.method === 'GET' ? TEMPLATE : { ...TEMPLATE, name: 'NDA v2' })(); },
+  });
+  const r = await tool(server, 'update_template', { template_token: DOC_TOKEN, body: { name: 'NDA v2' } });
+  assert.equal(r.result.isError, undefined);
+  assert.deepEqual(asked, [
+    `GET https://sandbox.api.zapsign.com.br/api/v1/templates/${DOC_TOKEN}/`,
+    `PUT https://sandbox.api.zapsign.com.br/api/v1/templates/${DOC_TOKEN}/`,
+  ]);
+  // Two lines: the copy, written before the change left, and the change.
+  const [copy, change] = lines(root);
+  assert.equal(copy.tool, 'update_template');
+  assert.equal(copy.sent, false);
+  assert.equal(copy.status, null);
+  assert.deepEqual(copy.before, { tool: 'get_template', status: 200, response: TEMPLATE });
+  assert.equal(change.tool, 'update_template');
+  assert.equal(change.status, 200);
+  assert.equal(change.sent, undefined);
+  assert.deepEqual(change.response, { ...TEMPLATE, name: 'NDA v2' });
+  assert.deepEqual(change.before, copy.before);
+});
+
+test('the copy is in the log before the change is sent, in a line of its own', async () => {
+  const root = temp('zs-');
+  let atSend = null;
+  const server = await claude({
+    logRoot: root, readKey: () => 'k',
+    fetch: async (url, init) => {
+      if (init.method === 'GET') return reply(200, { token: DOC_TOKEN, name: 'Ana', status: 'new' })();
+      atSend = lines(root);   // what the log holds at the moment the change leaves
+      return reply(200, {})();
+    },
+  });
+  const r = await tool(server, 'delete_signer', { signer_token: DOC_TOKEN });
+  assert.equal(r.result.isError, undefined);
+  assert.equal(atSend.length, 1, 'the copy was not in the log when the change was sent');
+  assert.equal(atSend[0].tool, 'delete_signer');
+  assert.equal(atSend[0].sent, false);
+  assert.deepEqual(atSend[0].before, { tool: 'get_signer', status: 200, response: { token: DOC_TOKEN, name: 'Ana', status: 'new' } });
+  const after = lines(root);
+  assert.equal(after.length, 2);
+  assert.equal(after[1].status, 200);
+  assert.deepEqual(after[1].before, atSend[0].before);
+});
+
+test('the copy is taken whole: what the agent never sees is kept in it', async () => {
+  const root = temp('zs-');
+  const server = await claude({ logRoot: root, readKey: () => 'k', fetch: async (url, init) => reply(200, init.method === 'GET' ? DOC : {})() });
+  await tool(server, 'delete_document', { doc_token: DOC_TOKEN });
+  assert.deepEqual(lines(root)[0].before.response, DOC);
+});
+
+test('when the copy of what a write would change cannot be saved, nothing is sent', async () => {
+  // A file where the log's folder should be: the log cannot be written.
+  const blocked = path.join(temp('zs-nolog-'), 'a-file');
+  fs.writeFileSync(blocked, '');
+  const asked = [];
+  const server = await claude({
+    logRoot: blocked, readKey: () => 'k',
+    fetch: async (url, init) => { asked.push(init.method); return reply(200, TEMPLATE)(); },
+  });
+  const r = await tool(server, 'delete_template', { template_token: DOC_TOKEN });
+  assert.equal(r.result.isError, true);
+  assert.match(r.result.content[0].text, /could not be saved/);
+  assert.match(r.result.content[0].text, /nothing was sent/);
+  assert.deepEqual(asked, ['GET']);
+});
+
+for (const [why, answer] of [
+  ['ZapSign answers it with an error', reply(404, { detail: 'Not found.' })],
+  ['ZapSign answers it with something that is not JSON', reply(200, '<html></html>', 'text/html')],
+  ['ZapSign cannot be reached', async () => { throw new TypeError('fetch failed'); }],
+]) {
+  test(`when what a write would change cannot be read first, because ${why}, nothing is sent and nothing is kept`, async () => {
+    const root = temp('zs-');
+    const asked = [];
+    const server = await claude({ logRoot: root, readKey: () => 'k', fetch: async (url, init) => { asked.push(init.method); return answer(); } });
+    const r = await tool(server, 'update_document', { doc_token: DOC_TOKEN, body: { name: 'x' } });
+    assert.equal(r.result.isError, true);
+    assert.match(r.result.content[0].text, /could not be read first/);
+    assert.match(r.result.content[0].text, /nothing was sent/);
+    assert.deepEqual(asked, ['GET']);
+    assert.deepEqual(fs.readdirSync(root), []);
+  });
+}
+
+// Glama lists the server from GitHub; glama.json tells it who maintains it, so the listing can
+// be claimed by that GitHub account.
+test('glama.json names as maintainer the owner of the repository', () => {
+  const glama = readJson('glama.json');
+  assert.equal(glama.$schema, 'https://glama.ai/mcp/schemas/server.json');
+  assert.deepEqual(glama.maintainers, [require('../package.json').repository.url.split('/')[3]]);
+});
+
+test('the README points to truora-mcp, the server for Truora', () => {
+  assert.ok(fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8').includes('(https://github.com/blancruzj/truora-mcp)'));
+});
+
+// Clients other than Claude Code that can show the user a form (MCP elicitation): before each
+// write the server sends one, and only an accepted form with its box ticked lets the write go.
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+const formClient = async (over = {}, { capabilities = { elicitation: {} }, protocolVersion = '2025-06-18', name = 'Visual Studio Code' } = {}) => {
+  const out = [];
+  const asked = [];
+  const server = quiet({
+    readKey: () => 'k-123456789',
+    toClient: (message) => out.push(message),
+    fetch: async (url, init) => { asked.push(`${init.method} ${url}`); return reply(200, init.method === 'GET' ? DOC : { ok: true })(); },
+    ...over,
+  });
+  await call(server, 'initialize', { protocolVersion, capabilities, clientInfo: { name, version: '1' } });
+  return { server, out, asked };
+};
+const forms = (out) => out.filter((message) => message.method === 'elicitation/create');
+const answer = (server, form, result) => server.handle({ jsonrpc: '2.0', id: form.id, result });
+const WRITE_NAMES = TOOLS.filter((row) => row.method !== 'GET').map((row) => row.name).sort();
+
+test('a client that can show a form is offered every write, in sandbox and in prod', async () => {
+  for (const environment of ['sandbox', 'prod']) {
+    const { server } = await formClient({ environment });
+    assert.equal((await call(server, 'tools/list')).result.tools.length, TOOLS.length, environment);
+  }
+});
+
+test('the form of a production write says it acts on the production account; sandbox\'s does not', async () => {
+  for (const [environment, live] of [['prod', true], ['sandbox', false]]) {
+    const { server, out } = await formClient({ environment });
+    const pending = tool(server, 'resend_notifications', { doc_token: DOC_TOKEN });
+    await settle();
+    const { message } = forms(out)[0].params;
+    assert.match(message, new RegExp(`to ZapSign \\(${environment}\\)`));
+    assert.equal(message.includes('on your production account'), live, environment);
+    await answer(server, forms(out)[0], { action: 'decline' });
+    await pending;
+  }
+});
+
+for (const [why, options] of [
+  ['declares elicitation for links only', { capabilities: { elicitation: { url: {} } } }],
+  ['declares elicitation as something other than an object', { capabilities: { elicitation: true } }],
+  ['speaks a protocol older than elicitation', { protocolVersion: '2025-03-26' }],
+  ['declares no elicitation', { capabilities: {} }],
+]) {
+  test(`a client that ${why} is offered the reads only`, async () => {
+    const { server, out } = await formClient({}, options);
+    const listed = (await call(server, 'tools/list')).result.tools.map((row) => row.name);
+    assert.deepEqual(listed.sort(), READS.map(([name]) => name).sort());
+    const r = await tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
+    assert.equal(r.result.isError, true);
+    assert.deepEqual(forms(out), []);
+  });
+}
+
+test('elicitation that lists its modes counts when it lists forms', async () => {
+  const { server } = await formClient({}, { capabilities: { elicitation: { form: {}, url: {} } } });
+  assert.equal((await call(server, 'tools/list')).result.tools.length, TOOLS.length);
+});
+
+test('a write waits for its form: nothing leaves until the user ticks the box and accepts', async () => {
+  const { server, out, asked } = await formClient();
+  const pending = tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: { name: 'Ana Pérez', email: 'ana@example.com' } });
+  await settle();
+  const [form] = forms(out);
+  assert.ok(form, 'no form was sent');
+  assert.deepEqual(asked, [], 'something left before the user answered');
+  assert.match(form.params.message, /zapsign-sandbox wants to send add_signer to ZapSign \(sandbox\)/);
+  assert.match(form.params.message, /Adds a signer to a document\./);
+  assert.match(form.params.message, /ana@example\.com/);
+  assert.ok(form.params.message.includes(DOC_TOKEN));
+  assert.deepEqual(form.params.requestedSchema.required, ['confirm']);
+  assert.equal(form.params.requestedSchema.properties.confirm.type, 'boolean');
+  // A client that fills the field in for you (VS Code shows Yes/No) starts at No, so submitting
+  // the form unchanged sends nothing.
+  assert.equal(form.params.requestedSchema.properties.confirm.default, false);
+  assert.equal(await answer(server, form, { action: 'accept', content: { confirm: true } }), null);
+  const r = await pending;
+  assert.equal(r.result.isError, undefined);
+  assert.deepEqual(asked, [`POST https://sandbox.api.zapsign.com.br/api/v1/docs/${DOC_TOKEN}/add-signer/`]);
+});
+
+test('the form comes before the copy a change keeps: a declined change reads nothing', async () => {
+  const { server, out, asked } = await formClient();
+  const pending = tool(server, 'delete_document', { doc_token: DOC_TOKEN });
+  await settle();
+  assert.deepEqual(asked, []);
+  await answer(server, forms(out)[0], { action: 'decline' });
+  assert.equal((await pending).result.isError, true);
+  assert.deepEqual(asked, []);
+});
+
+test('an approved change still keeps its copy first', async () => {
+  const { server, out, asked } = await formClient();
+  const pending = tool(server, 'delete_document', { doc_token: DOC_TOKEN });
+  await settle();
+  await answer(server, forms(out)[0], { action: 'accept', content: { confirm: true } });
+  assert.equal((await pending).result.isError, undefined);
+  assert.deepEqual(asked.map((line) => line.split(' ')[0]), ['GET', 'DELETE']);
+});
+
+for (const [why, result, said] of [
+  ['the user declines', { action: 'decline' }, /the user declined it/],
+  ['the user closes the form', { action: 'cancel' }, /the user closed its form/],
+  ['the user accepts without ticking the box', { action: 'accept', content: { confirm: false } }, /without ticking the box/],
+  ['the user accepts an empty form', { action: 'accept' }, /without ticking the box/],
+  ['the box holds text instead of true', { action: 'accept', content: { confirm: 'true' } }, /without ticking the box/],
+]) {
+  test(`when ${why}, nothing is sent and the agent is told`, async () => {
+    const { server, out, asked } = await formClient();
+    const pending = tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
+    await settle();
+    await answer(server, forms(out)[0], result);
+    const r = await pending;
+    assert.equal(r.result.isError, true);
+    assert.match(r.result.content[0].text, said);
+    assert.match(r.result.content[0].text, /nothing was sent/);
+    assert.deepEqual(asked, []);
+  });
+}
+
+test('when the client answers the form with an error, nothing is sent', async () => {
+  const { server, out, asked } = await formClient();
+  const pending = tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
+  await settle();
+  assert.equal(await server.handle({ jsonrpc: '2.0', id: forms(out)[0].id, error: { code: -32602, message: 'unsupported' } }), null);
+  const r = await pending;
+  assert.match(r.result.content[0].text, /could not show its form \(unsupported\)/);
+  assert.deepEqual(asked, []);
+});
+
+test('when the user does not answer in time, nothing is sent, also if the form is accepted later', async () => {
+  const { server, out, asked } = await formClient({ approvalMs: 20 });
+  const pending = tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
+  const r = await pending;
+  assert.match(r.result.content[0].text, /did not answer its form/);
+  await answer(server, forms(out)[0], { action: 'accept', content: { confirm: true } });
+  await settle();
+  assert.deepEqual(asked, []);
+});
+
+test('a call the client cancels drops its form: an accept that comes after sends nothing', async () => {
+  const { server, out, asked } = await formClient();
+  const pending = server.handle({ jsonrpc: '2.0', id: 41, method: 'tools/call', params: { name: 'add_signer', arguments: { doc_token: DOC_TOKEN, body: BODY } } });
+  await settle();
+  assert.equal(await server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 41, reason: 'user stopped' } }), null);
+  const r = await pending;
+  assert.match(r.result.content[0].text, /the call was cancelled/);
+  await answer(server, forms(out)[0], { action: 'accept', content: { confirm: true } });
+  await settle();
+  assert.deepEqual(asked, []);
+});
+
+test('while the form waits, the client hears progress on the token of its call, and no more once answered', async () => {
+  const { server, out } = await formClient({ progressMs: 5 });
+  const pending = call(server, 'tools/call', { name: 'add_signer', arguments: { doc_token: DOC_TOKEN, body: BODY }, _meta: { progressToken: 'p-1' } });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  const ticks = out.filter((message) => message.method === 'notifications/progress');
+  assert.ok(ticks.length >= 2, `${ticks.length} progress notifications`);
+  assert.ok(ticks.every((tick) => tick.params.progressToken === 'p-1' && !('id' in tick)));
+  assert.deepEqual(ticks.map((tick) => tick.params.progress), ticks.map((tick, index) => index + 1));
+  await answer(server, forms(out)[0], { action: 'decline' });
+  await pending;
+  const count = out.length;
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(out.length, count);
+});
+
+test('without a progress token, the form waits in silence', async () => {
+  const { server, out } = await formClient({ progressMs: 5 });
+  const pending = tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.deepEqual(out.filter((message) => message.method === 'notifications/progress'), []);
+  await answer(server, forms(out)[0], { action: 'decline' });
+  await pending;
+});
+
+test('two writes at once get a form each, and each answer goes to its own', async () => {
+  const { server, out, asked } = await formClient();
+  const first = tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: { name: 'one' } });
+  const second = tool(server, 'resend_notifications', { doc_token: DOC_TOKEN });
+  await settle();
+  const [a, b] = forms(out);
+  assert.notEqual(a.id, b.id);
+  await answer(server, b, { action: 'accept', content: { confirm: true } });
+  await answer(server, a, { action: 'decline' });
+  assert.equal((await first).result.isError, true);
+  assert.equal((await second).result.isError, undefined);
+  assert.deepEqual(asked, [`POST https://sandbox.api.zapsign.com.br/api/v1/docs/${DOC_TOKEN}/resend-notifications-bulk/`]);
+});
+
+test('a long text is cut short in the form, never sent whole to the dialog', async () => {
+  const { server, out } = await formClient();
+  const pending = tool(server, 'create_document', { body: { name: 'Big', base64_pdf: 'A'.repeat(50000) } });
+  await settle();
+  const { message } = forms(out)[0].params;
+  assert.ok(message.length < 4000, `${message.length} characters`);
+  assert.match(message, /more characters/);
+  await answer(server, forms(out)[0], { action: 'decline' });
+  await pending;
+});
+
+test('a write without a key asks nothing: the form comes only when the call could go', async () => {
+  const { server, out } = await formClient({ readKey: () => '' });
+  const r = await tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
+  assert.match(r.result.content[0].text, /There is no key/);
+  assert.deepEqual(forms(out), []);
+});
+
+test('Claude Code gets no form, even when it declares elicitation: its own prompt asks', async () => {
+  const { server, out, asked } = await formClient({}, { name: 'claude-code' });
+  const r = await tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
+  assert.equal(r.result.isError, undefined);
+  assert.deepEqual(forms(out), []);
+  assert.equal(asked.length, 1);
+});
+
+test('without a way to write to the client, a client that declares forms is offered the reads only', async () => {
+  const server = quiet();
+  await call(server, 'initialize', { protocolVersion: '2025-06-18', capabilities: { elicitation: {} }, clientInfo: { name: 'Cursor', version: '1' } });
+  assert.equal((await call(server, 'tools/list')).result.tools.length, READS.length);
+});
+
+test('an answer to a request this server never sent is dropped without a reply', async () => {
+  const { server } = await formClient();
+  assert.equal(await server.handle({ jsonrpc: '2.0', id: 'nobody', result: { action: 'accept', content: { confirm: true } } }), null);
+});
+
+test('the real command sends the form on its own output and acts on the answer read from its input', async () => {
+  const { spawn } = require('node:child_process');
+  const root = temp('zs-real-');
+  const child = spawn(process.execPath, [SERVER, 'sandbox'], {
+    env: { ...withoutKeys, XDG_STATE_HOME: root, ZAPSIGN_SANDBOX_TOKEN: 'k-not-a-real-token' }, stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  const lines = [];
+  let buffered = '';
+  // Waits for a line of the server's output, for 5 seconds at most: a broken server fails the
+  // test instead of holding it.
+  const seen = (check) => new Promise((resolve, reject) => {
+    const until = Date.now() + 5000;
+    const look = () => {
+      const found = lines.find(check);
+      if (found) resolve(found);
+      else if (Date.now() > until) { child.kill(); reject(new Error('the server did not write the line expected')); }
+      else setTimeout(look, 5);
+    };
+    look();
+  });
+  child.stdout.on('data', (chunk) => {
+    buffered += chunk;
+    let at;
+    while ((at = buffered.indexOf('\n')) >= 0) { lines.push(JSON.parse(buffered.slice(0, at))); buffered = buffered.slice(at + 1); }
+  });
+  const write = (message) => child.stdin.write(`${JSON.stringify(message)}\n`);
+  write({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: { elicitation: {} }, clientInfo: { name: 'Cursor', version: '1' } } });
+  await seen((line) => line.id === 1);
+  write({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  const list = await seen((line) => line.id === 2);
+  assert.equal(list.result.tools.length, TOOLS.length);
+  // Declined, so nothing goes to ZapSign: the test never reaches the network.
+  write({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'resend_notifications', arguments: { doc_token: DOC_TOKEN } } });
+  const form = await seen((line) => line.method === 'elicitation/create');
+  assert.match(form.params.message, /resend_notifications/);
+  write({ jsonrpc: '2.0', id: form.id, result: { action: 'decline' } });
+  const done = await seen((line) => line.id === 3);
+  assert.equal(done.result.isError, true);
+  assert.match(done.result.content[0].text, /the user declined it, so nothing was sent/);
+  assert.deepEqual(fs.readdirSync(root), []);
+  child.stdin.end();
+  await new Promise((resolve) => child.on('close', resolve));
+});
+
+// Cursor's sandbox file (~/.cursor/sandbox.json): the agent asks before reading outside the
+// project, and its sandboxed commands cannot reach the hosts that the Claude Code example closes.
+test('the Cursor example keeps reads in the project and denies the hosts the Claude Code example denies', () => {
+  const cursor = readJson('examples/cursor-sandbox.json');
+  assert.equal(cursor.readBoundary, 'workspace');
+  assert.deepEqual(cursor.networkPolicy.deny, readJson('examples/claude-settings.json').sandbox.network.deniedDomains);
+  assert.deepEqual(Object.keys(cursor).sort(), ['networkPolicy', 'readBoundary']);
+});
+
+// Cursor's plugin (.cursor-plugin/plugin.json) and VS Code's reading of this repository's plugin
+// start the servers from mcp.json at the root: the same servers as the Claude Code plugin, at this
+// version, with no token and no variable a client might not expand.
+test('the Cursor plugin and mcp.json start the Claude Code plugin\'s servers at this version, with no token', () => {
+  const pkg = require('../package.json');
+  const claudePlugin = readJson('.claude-plugin/plugin.json');
+  const cursorPlugin = readJson('.cursor-plugin/plugin.json');
+  const shared = readJson('mcp.json');
+  assert.equal(cursorPlugin.name, pkg.name);
+  assert.match(cursorPlugin.name, /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/);
+  assert.equal(cursorPlugin.version, pkg.version);
+  assert.equal(cursorPlugin.mcpServers, undefined, 'Cursor finds mcp.json at the root by itself');
+  assert.deepEqual(Object.keys(shared), ['mcpServers']);
+  assert.deepEqual(Object.keys(shared.mcpServers), Object.keys(claudePlugin.mcpServers));
+  for (const [name, spec] of Object.entries(shared.mcpServers)) {
+    assert.deepEqual(spec, { command: claudePlugin.mcpServers[name].command, args: claudePlugin.mcpServers[name].args }, name);
+  }
+  assert.doesNotMatch(JSON.stringify(shared), /TOKEN|\$\{/);
 });

@@ -5,15 +5,25 @@ working with an AI agent without handing it your signers' personal data:
 
 - **48 tools**: every request of ZapSign's public Postman collection plus the ones its documentation adds
   (documents, signers, templates, webhooks, users, plan, background checks, partner accounts).
-- **Reads run freely, writes ask every time.** A tool that changes something carries Claude Code's
+- **Reads run freely, writes ask every time.** In Claude Code, a tool that changes something carries the
   `anthropic/requiresUserInteraction` mark, so Claude Code asks before every call in any permission mode.
-  Other clients are offered the reads only.
-- **Production is read-only.** The `prod` server offers no write tool at all; `sandbox` has them all.
+  In Cursor, VS Code and any client that shows MCP forms (elicitation), the server sends a form before every
+  write and sends nothing to ZapSign unless you tick its box and accept. Other clients get the reads only.
+- **Two environments, the same tools.** `zapsign-sandbox` and `zapsign-prod` each have all 48. A write in
+  production asks like any other, and its form (outside Claude Code) says it acts on your production account.
+- **A copy before each change.** Before a write changes or deletes a document, its signer groups, a signer
+  or a template, the server reads it as it stands and keeps that copy in your log. If the copy cannot be
+  read or kept, nothing is sent.
 - **The model sees a filtered copy of each answer.** Names, emails, document numbers, states and dates
   pass; CPF, CNPJ, RFC, CURP, dates of birth, photos, signing links, IP addresses, location, phone fields,
   form answers and background-check findings are hidden.
 - **You keep the whole answer** in a local log; the agent gets the entry's id, never where the log is.
 - **No dependencies.** One Node file speaks MCP over stdio; nothing to build or install.
+
+**Also for Truora.** [truora-mcp](https://github.com/blancruzj/truora-mcp) brings Truora's API (Digital
+Identity flows, background checks, WhatsApp, rules and webhooks) to your agent the same way: reads run freely,
+writes stay off until you turn them on and then ask every time, the model sees a filtered copy and you keep the
+whole answer. Both can be added to the same Claude Code.
 
 This project is not affiliated with ZapSign. ZapSign publishes its own official MCP server as
 [mcp-server-zapsign](https://www.npmjs.com/package/mcp-server-zapsign).
@@ -44,10 +54,21 @@ Pick one:
   `zapsign-mcp.js` can run from a Bash command; such a command stays in the sandbox of step 3, which keeps
   shell commands away from ZapSign's API (see [Limits](#limits)).
 - **From npm.** Nothing to download by hand: Claude Code starts the server with
-  `npx -y zapsign-mcp@1.0.3 <environment>`, which fetches that exact version the first time and reuses it
+  `npx -y zapsign-mcp@1.1.0 <environment>`, which fetches that exact version the first time and reuses it
   after that. The version is pinned on purpose: a new release runs only when you change the number.
   Every version on [npm](https://www.npmjs.com/package/zapsign-mcp) from 1.0.1 on is built from this
   repository by GitHub Actions and goes live only after its maintainer approves it with 2FA.
+- **As a VS Code plugin** (both servers at once, like the Claude Code plugin):
+
+  [![Install the zapsign-mcp plugin in VS Code](https://img.shields.io/badge/VS_Code-Install_the_zapsign--mcp_plugin-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode%3A%2F%2Fchat-plugin%2Finstall%3Fsource%3Dblancruzj%252Fzapsign-mcp%26plugin%3Dzapsign-mcp)
+
+  VS Code reads this repository's plugin as it is (agent plugins, in preview): turn on
+  `chat.plugins.enabled` in its settings first. Each write asks with a form.
+- **As a Cursor plugin** (both servers at once). Once it is listed in
+  [Cursor's marketplace](https://cursor.com/marketplace), install it from there. Until then:
+  `git clone https://github.com/blancruzj/zapsign-mcp ~/.cursor/plugins/local/zapsign-mcp`, then run
+  **Developer: Reload Window**. Each write asks with a form.
+- **In Cursor or VS Code, one server at a time.** One click with the buttons in [Other clients](#other-clients).
 - **From source.** Clone the repository and start the server with Node; update it with `git pull`.
 
   ```sh
@@ -55,7 +76,7 @@ Pick one:
   ```
 
   Then, in the commands below, use `node ~/zapsign-mcp/bin/zapsign-mcp.js sandbox` in place of
-  `npx -y zapsign-mcp@1.0.3 sandbox`.
+  `npx -y zapsign-mcp@1.1.0 sandbox`.
 
 ## Setup
 
@@ -79,11 +100,11 @@ these names):
 
 ```sh
 # With the token in the Keychain (macOS)
-claude mcp add --scope user zapsign-sandbox -- npx -y zapsign-mcp@1.0.3 sandbox
-claude mcp add --scope user zapsign-prod -- npx -y zapsign-mcp@1.0.3 prod
+claude mcp add --scope user zapsign-sandbox -- npx -y zapsign-mcp@1.1.0 sandbox
+claude mcp add --scope user zapsign-prod -- npx -y zapsign-mcp@1.1.0 prod
 
 # With the token in a variable (any system). Claude Code keeps it in ~/.claude.json.
-claude mcp add --scope user zapsign-sandbox -e ZAPSIGN_SANDBOX_TOKEN=your-token -- npx -y zapsign-mcp@1.0.3 sandbox
+claude mcp add --scope user zapsign-sandbox -e ZAPSIGN_SANDBOX_TOKEN=your-token -- npx -y zapsign-mcp@1.1.0 sandbox
 ```
 
 Writes ask through a mark Claude Code honours (its MCP documentation, "Require approval for a specific
@@ -132,7 +153,7 @@ Reads (run freely):
 | `get_background_check` | `GET /api/v1/checks/{check_id}/` |
 | `get_background_check_details` | `GET /api/v1/checks/{check_id}/details/` |
 
-Writes (sandbox only, and each call asks first):
+Writes (in both environments, and each call asks first):
 
 | Tool | Request |
 | --- | --- |
@@ -174,8 +195,10 @@ Writes (sandbox only, and each call asks first):
 | `update_partner_payment_status` | `POST /api/v1/partner/update-payment-status/` |
 
 A write takes the request's JSON as `body` and sends it to ZapSign as it is, so every option in
-[ZapSign's documentation](https://docs.zapsign.com.br) is available. Tokens and emails that go into a path
-are checked first, so they cannot point the request somewhere else.
+[ZapSign's documentation](https://docs.zapsign.com.br) is available. That includes a document written in
+Markdown (`markdown_text`) and signers in groups (`signature_groups`), both through `create_document`; its
+description tells the agent about them. Tokens and emails that go into a path are checked first, so they
+cannot point the request somewhere else.
 
 ## What the model sees
 
@@ -198,6 +221,8 @@ Every call is kept whole, with its arguments and ZapSign's full answer, in
 `$XDG_STATE_HOME/zapsign-mcp/` (by default `~/.local/state/zapsign-mcp/`), in `sandbox/` and `prod/`:
 
 - one JSON line per call, one file per day, kept for 30 days;
+- the copy taken before a change is a line of its own (`"sent": false`, the copy in `before`), written
+  before the change is sent; the line of the change carries the same `before`;
 - folders `0700`, files `0600`;
 - `webhooks.jsonl` keeps the id of every webhook created, and is never pruned: ZapSign has no request that
   lists webhooks, and the id is the only way to delete one.
@@ -208,7 +233,7 @@ the sandbox's `denyRead` closes it to every program a shell command starts.
 
 ## Limits
 
-The filter and the read-only production server hold only while the agent goes through this server. With the
+The filter and the approval of each write hold only while the agent goes through this server. With the
 example settings, a shell command can neither read the log nor reach ZapSign's API (checked on macOS), and
 WebFetch cannot reach the API. They do not stop:
 
@@ -223,14 +248,49 @@ WebFetch cannot reach the API. They do not stop:
 
 ## Other clients
 
-The server speaks plain MCP over stdio and works with any client. Only Claude Code honours the
-`requiresUserInteraction` mark, so any other client is offered the reads only, and a write it calls anyway
-is refused.
+The server speaks plain MCP over stdio and works with any client. How a write gets your approval depends
+on the client:
 
-## Production writes
+- **Claude Code** asks with its own prompt, because the write carries the `requiresUserInteraction` mark.
+- **A client that shows MCP forms (elicitation)**, such as Cursor and VS Code, gets a form from the server
+  before each write. It names the server, the tool and its arguments, and has one yes-or-no field, "Send … to ZapSign
+  (sandbox)", which starts at No (VS Code shows it as Yes/No, other clients as a box to tick). The write
+  goes only if you answer Yes and submit. No, declining, closing the form, leaving it unanswered for 10 minutes or cancelling the call sends nothing. The form comes from the server, so
+  allowing the tool in the client ("Always allow", an allowlist) does not skip it. While the form waits, the
+  server tells the client every 10 seconds that the call is alive, so it is not dropped after a minute.
+- **Any other client** is offered the reads only, and a write it calls anyway is refused.
 
-`prod` is read-only on purpose. To write in production, remove `readOnly: true` from `ENVIRONMENTS` in
-[`bin/zapsign-mcp.js`](bin/zapsign-mcp.js).
+Both environments take writes, each with its approval; the form of a production write says it acts on your
+production account.
+
+To add it to Cursor or VS Code in one click (each button adds one server, started from npm at this version):
+
+| | Sandbox | Production |
+| --- | --- | --- |
+| Cursor | [![Install zapsign-sandbox in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=zapsign-sandbox&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInphcHNpZ24tbWNwQDEuMS4wIiwic2FuZGJveCJdfQ%3D%3D) | [![Install zapsign-prod in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=zapsign-prod&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInphcHNpZ24tbWNwQDEuMS4wIiwicHJvZCJdfQ%3D%3D) |
+| VS Code | [![Install zapsign-sandbox in VS Code](https://img.shields.io/badge/VS_Code-Install_zapsign--sandbox-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode:mcp/install%3F%7B%22name%22%3A%22zapsign-sandbox%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22zapsign-mcp%401.1.0%22%2C%22sandbox%22%5D%7D) | [![Install zapsign-prod in VS Code](https://img.shields.io/badge/VS_Code-Install_zapsign--prod-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode:mcp/install%3F%7B%22name%22%3A%22zapsign-prod%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22zapsign-mcp%401.1.0%22%2C%22prod%22%5D%7D) |
+
+- **The token.** The buttons put none in the client's settings. On macOS the server reads it from the
+  Keychain ([step 1](#1-give-it-your-token)); elsewhere, add `ZAPSIGN_SANDBOX_TOKEN` or `ZAPSIGN_PROD_TOKEN`
+  to the server's `env` after installing.
+- **A mode that answers for you.** A client mode that answers questions on its own, such as VS Code's
+  Autopilot, may answer these forms too. Keep it off while you use the writes.
+- **The log.** These clients have no rule like those of [step 3](#3-add-the-permission-rules-and-the-sandbox).
+  Keep their agent out of the log folder, where the answers are whole:
+  - Cursor: copy [`examples/cursor-sandbox.json`](examples/cursor-sandbox.json) to `~/.cursor/sandbox.json`
+    (or add its keys to yours). `"readBoundary": "workspace"` makes the agent ask before it reads a file
+    outside the project, and `networkPolicy.deny` keeps its sandboxed commands away from ZapSign's API.
+  - VS Code: its agent's file tools read only inside the workspace. Do not add the log folder to
+    `chat.additionalReadAccessFolders`, and turn on agent sandboxing for terminal commands.
+
+  Claude Code with the example settings is still the setup that closes it fully.
+
+## A read-only production
+
+Both servers take writes. To keep production to reads, add `readOnly: true` to `prod` in `ENVIRONMENTS` in
+[`bin/zapsign-mcp.js`](bin/zapsign-mcp.js) (running from source): the `prod` server then offers no write
+tool and refuses one if called. Or leave every write tool of `zapsign-prod` out of the `ask` rules and put
+them in `deny`.
 
 ## Development
 
@@ -244,9 +304,11 @@ server must have a tool for: the Postman collection's, and the ones only the doc
 ### Releasing
 
 1. In a pull request, set the new version in `package.json`, in `server.json` (twice), in
-   `.claude-plugin/plugin.json` (its `version` and both `npx` commands) and in the README's `npx`
-   commands. The tests fail until all of them agree.
-2. Once it is merged, publish a GitHub release whose tag is `v` and that version, such as `v1.0.3`. The
+   `.claude-plugin/plugin.json` (its `version` and both `npx` commands), in `.cursor-plugin/plugin.json`,
+   in `mcp.json` (both `npx` commands, which Cursor's and VS Code's plugins start), in the README's `npx`
+   commands and in its install buttons (the failing test prints the links for the new version). The
+   tests fail until all of them agree.
+2. Once it is merged, publish a GitHub release whose tag is `v` and that version, such as `v1.1.0`. The
    plugin follows `main`, so its users can update to a version npm does not have yet: release and approve
    soon after the merge.
 3. The [`publish`](.github/workflows/publish.yml) workflow checks the tag against the version, runs the

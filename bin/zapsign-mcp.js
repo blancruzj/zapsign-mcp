@@ -4,13 +4,21 @@
 //
 // A GET is a read (the tools named get_… and list_…) and runs freely. Every other request
 // changes something at ZapSign, or sends it a file, and runs only after the user approves that
-// very call: it carries the mark that makes Claude Code ask each time, in any permission mode,
-// and no other client is offered it. Such a tool is named for what it does, starting with a
-// verb (create_, add_, update_, delete_…), so that a settings file can ask per verb too
-// (examples/claude-settings.json).
+// very call. In Claude Code it carries the mark that makes Claude Code ask each time, in any
+// permission mode. A client that can show the user a form (MCP elicitation, as Cursor and VS
+// Code do) is sent one for each such call, and only a form the user accepts with its box ticked
+// lets the call go. No other client is offered a write. Such a tool is named for what it does,
+// starting with a verb (create_, add_, update_, delete_…), so that a settings file can ask per
+// verb too (examples/claude-settings.json).
 //
-// The PROD environment is read-only (`readOnly` below): it offers no write tool at all and
-// refuses one if called. Sandbox keeps its writes. Remove the flag to write in production.
+// Before a tool changes or deletes a document, its signer groups, a signer or a template
+// (`backup` in TOOLS), the server reads it as it stands, with the get_ tool of the same token,
+// and writes that copy to the log before the change leaves, so the change can be undone. When
+// that read fails, or the copy cannot be written, nothing is sent.
+//
+// Both environments take writes, each approved by the user as above; a write in prod acts on
+// the real account, and its form says so. An environment given `readOnly: true` in ENVIRONMENTS
+// offers no write tool at all and refuses one if called.
 //
 // One process per environment. The host is fixed by the environment's name. The key is read
 // when a tool is called: from ZAPSIGN_SANDBOX_TOKEN or ZAPSIGN_PROD_TOKEN when the client sets
@@ -43,7 +51,7 @@ const ENVIRONMENTS = {
     host: 'https://sandbox.api.zapsign.com.br', variable: 'ZAPSIGN_SANDBOX_TOKEN', keychain: 'zapsign-mcp-sandbox', logDir: 'sandbox',
   },
   prod: {
-    host: 'https://api.zapsign.com.br', variable: 'ZAPSIGN_PROD_TOKEN', keychain: 'zapsign-mcp-prod', logDir: 'prod', readOnly: true,
+    host: 'https://api.zapsign.com.br', variable: 'ZAPSIGN_PROD_TOKEN', keychain: 'zapsign-mcp-prod', logDir: 'prod', live: true,
   },
 };
 // The log folder: in XDG_STATE_HOME when it is set to an absolute path, else in ~/.local/state.
@@ -54,6 +62,12 @@ const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const TIMEOUT_MS = 30000;
 const LOG_DAYS = 30;
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+// How long a write waits for the user to answer its form, and how often meanwhile the client
+// hears that the call is still alive (some clients give up on a silent call after a minute).
+const APPROVAL_MS = 10 * 60 * 1000;
+const PROGRESS_MS = 10 * 1000;
+// Elicitation came with this version of the protocol.
+const FORMS_SINCE = '2025-06-18';
 
 // What goes into the path of the request: a token is letters, digits and hyphens only, and an
 // email has no slash, question mark or hash, so neither can name another path, a query or a
@@ -118,7 +132,7 @@ const TOOLS = [
     }),
 
   write('create_document', 'POST', '/api/v1/docs/',
-    'Creates a document from a PDF or a DOCX, with its signers. Body: name, one of url_pdf, base64_pdf, url_docx or base64_docx, signers[], and the other options of the API (lang, external_id, folder_path, one-click fields). Anchors: a signer signs where the PDF carries an anchor text, written in white so it does not show, when the signer has signature_placement (the signature with its details) or rubrica_placement (the bare signature) set to that text. Each signer has their own anchor (<<signer1>>, <<signer2>>, <<signer3>>…), and a signer whose anchor appears several times signs in every place. Anchors work the same in create_document_from_template, add_signer and update_signer.'),
+    'Creates a document from a PDF, a DOCX or Markdown text, with its signers. Body: name, one of url_pdf, base64_pdf, url_docx, base64_docx or markdown_text (Markdown that ZapSign turns into the document), signers[], and the other options of the API (lang, external_id, folder_path, one-click fields). Signer groups: signature_groups[] of { order_group, title, minimum_signatures_required }, each signer\'s order_group naming its group, and signature_order_active so the groups sign one after another; every signer must be in a group, the group numbers must run without gaps, and delete_signer_groups undoes the groups. Anchors: a signer signs where the PDF carries an anchor text, written in white so it does not show, when the signer has signature_placement (the signature with its details) or rubrica_placement (the bare signature) set to that text. Each signer has their own anchor (<<signer1>>, <<signer2>>, <<signer3>>…), and a signer whose anchor appears several times signs in every place. Anchors work the same in create_document_from_template, add_signer and update_signer.'),
   write('create_document_async', 'POST', '/api/v1/docs/async/',
     'The same as create_document, processed in the background: for large files.'),
   write('create_document_from_template', 'POST', '/api/v1/models/create-doc/',
@@ -136,13 +150,13 @@ const TOOLS = [
   write('resend_notifications', 'POST', '/api/v1/docs/{doc_token}/resend-notifications-bulk/',
     'Sends the signing notification again to every signer of a document who has not signed.', NO_BODY),
   write('update_document', 'PUT', '/api/v1/docs/{doc_token}/',
-    'Changes a document that is still pending: its name, signing deadline, folder, or the names of its extra documents. Body: name, date_limit_to_sign (YYYY-MM-DD), folder_path or folder_token, extra_docs[] of { token, name }.'),
+    'Changes a document that is still pending: its name, signing deadline, folder, or the names of its extra documents. Body: name, date_limit_to_sign (YYYY-MM-DD), folder_path or folder_token, extra_docs[] of { token, name }.', { backup: 'get_document' }),
   write('reprocess_document', 'POST', '/api/v1/docs/{doc_token}/reprocess-doc/',
     "Sends a document's webhook again, makes its signed PDF again, or both. It runs in the background: check the document a few minutes later. Body: send_webhook, resign_doc; both default to false, so an empty body does nothing."),
   write('delete_document', 'DELETE', '/api/v1/docs/{doc_token}/',
-    'Deletes a document, with its signers. It cannot be undone.', { ...NO_BODY, destructive: true }),
+    'Deletes a document, with its signers. It cannot be undone.', { ...NO_BODY, destructive: true, backup: 'get_document' }),
   write('delete_signer_groups', 'DELETE', '/api/v1/signature-group/{doc_token}/',
-    'Removes the signer groups of a document: its signers go back to how they were before they were grouped.', { ...NO_BODY, destructive: true }),
+    'Removes the signer groups of a document: its signers go back to how they were before they were grouped.', { ...NO_BODY, destructive: true, backup: 'get_document' }),
   write('reject_document', 'POST', '/api/v1/refuse/',
     'Cancels a document: it can no longer be signed. Body: doc_token, rejected_reason, notify_signer.', { destructive: true }),
   write('reject_document_by_user', 'POST', '/api/v1/refuse/by-user/',
@@ -158,19 +172,19 @@ const TOOLS = [
   write('add_signer', 'POST', '/api/v1/docs/{doc_token}/add-signer/',
     'Adds a signer to a document. Body: name and the signer options of the API (email, phone, auth_mode, order_group).'),
   write('update_signer', 'POST', '/api/v1/signers/{signer_token}/',
-    'Changes a signer who has not signed yet. Body: the fields to change.'),
+    'Changes a signer who has not signed yet. Body: the fields to change.', { backup: 'get_signer' }),
   write('delete_signer', 'DELETE', '/api/v1/signer/{signer_token}/remove/',
-    'Removes a signer who has not signed yet. It cannot be undone.', { ...NO_BODY, destructive: true }),
+    'Removes a signer who has not signed yet. It cannot be undone.', { ...NO_BODY, destructive: true, backup: 'get_signer' }),
   write('reset_signer_validation_attempts', 'PUT', '/api/v1/reset-auth-attempts/{signer_token}/',
     'Lets a signer who failed their validations (selfie, document photo) try again.', NO_BODY),
   write('create_template', 'POST', '/api/v1/templates/create',
     'Creates a template from a DOCX. Body: name, docx_url or base64_docx, lang, observers, first_signer, folder_path, redirect_link.'),
   write('update_template', 'PUT', '/api/v1/templates/{template_token}/',
-    'Changes a template. Body: name, lang, observers, first_signer, folder_path, redirect_link.'),
+    'Changes a template. Body: name, lang, observers, first_signer, folder_path, redirect_link.', { backup: 'get_template' }),
   write('update_template_form', 'POST', '/api/v1/templates/update-form/',
     'Sets the form a template asks its signer to fill. Body: template_id, inputs[], custom_intro, youtube_video_code.'),
   write('delete_template', 'DELETE', '/api/v1/templates/{template_token}/',
-    'Deletes a template. It cannot be undone.', { ...NO_BODY, destructive: true }),
+    'Deletes a template. It cannot be undone.', { ...NO_BODY, destructive: true, backup: 'get_template' }),
   write('create_webhook', 'POST', '/api/v1/user/company/webhook/',
     'Registers a webhook and saves the id it returns to the webhook registry kept for the user, since ZapSign has no request that lists webhooks and the id is the only way to delete one later. Body: url, type, and optionally doc_token and headers[].'),
   write('delete_webhook', 'DELETE', '/api/v1/user/company/webhook/delete/',
@@ -203,11 +217,17 @@ function properties(tool) {
 }
 const required = (tool) => [...pathNames(tool), ...(tool.upload ? ['file_path'] : []), ...(tool.body === 'required' ? ['body'] : [])];
 
+// A write's description ends saying that a copy is kept, when one is, and that it asks first.
+const BACKUP_NOTE = "The version before the change is kept in the user's log.";
+const describe = (tool) => {
+  if (reads(tool)) return tool.description;
+  return [tool.description, ...(tool.backup ? [BACKUP_NOTE] : []), 'Runs only after the user approves the call.'].join(' ');
+};
 // What a client is told about a tool. A tool that is not a read carries the mark that makes
 // Claude Code ask on every call, whatever its permission mode.
 const definition = (tool) => ({
   name: tool.name,
-  description: reads(tool) ? tool.description : `${tool.description} Runs only after the user approves the call.`,
+  description: describe(tool),
   inputSchema: { type: 'object', properties: properties(tool), required: required(tool), additionalProperties: false },
   annotations: reads(tool) ? { readOnlyHint: true } : { readOnlyHint: false, destructiveHint: Boolean(tool.destructive) },
   ...(reads(tool) ? {} : { _meta: { 'anthropic/requiresUserInteraction': true } }),
@@ -265,25 +285,100 @@ const keychainKey = (item) => execFileSync(
   'security', ['find-generic-password', '-s', item, '-a', os.userInfo().username, '-w'],
   { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
 );
+// A variable that a client passed on without expanding it (`${ZAPSIGN_SANDBOX_TOKEN:-}` left as
+// text, as a client that does not read Claude Code's plugin syntax may do) is not a key.
+const given = (value) => typeof value === 'string' && value !== '' && !/^\$\{[^}]*\}$/.test(value);
 // The key of an environment: its own variable when the client sets one, else, on macOS, its
 // Keychain item. Another environment's variable is never used.
 const keyFor = (settings, env = process.env, platform = process.platform, keychain = keychainKey) => {
-  if (env[settings.variable]) return env[settings.variable];
+  if (given(env[settings.variable])) return env[settings.variable];
   return platform === 'darwin' ? keychain(settings.keychain) : '';
 };
 
-function createServer({ environment, fetch, readKey, logRoot, now }) {
+// What the form of a write shows: the call's arguments, with each long text cut short (a PDF
+// in base64 runs to megabytes) and the whole cut at a size a dialog can show.
+const SHOWN_TEXT = 200;
+const SHOWN_ALL = 3000;
+function shownArguments(args) {
+  const text = JSON.stringify(args, (name, value) => (typeof value === 'string' && value.length > SHOWN_TEXT
+    ? `${value.slice(0, SHOWN_TEXT)}… [${value.length - SHOWN_TEXT} more characters]`
+    : value), 2);
+  return text.length > SHOWN_ALL ? `${text.slice(0, SHOWN_ALL)}\n… [${text.length - SHOWN_ALL} more characters]` : text;
+}
+
+function createServer({
+  environment, fetch, readKey, logRoot, now, toClient, approvalMs = APPROVAL_MS, progressMs = PROGRESS_MS,
+}) {
   if (!Object.hasOwn(ENVIRONMENTS, environment)) throw new Error(`unknown environment '${environment}'`);
   const settings = ENVIRONMENTS[environment];
+  const serverName = `zapsign-${environment}`;
 
   // Who is on the other end, as it said in `initialize`. Claude Code asks the user before a
-  // tool that carries the asks-first mark or matches an ask rule; another client has neither,
-  // so it is offered the reads only and a write it calls anyway is refused.
+  // tool that carries the asks-first mark or matches an ask rule. A client that declared form
+  // elicitation can show the user a form, so this server asks there itself. Another client has
+  // neither, so it is offered the reads only and a write it calls anyway is refused.
   let client = '';
+  let showsForms = false;
   const asksFirst = () => client === 'claude-code';
-  // A write is offered only when this environment is not read-only and the client is Claude
-  // Code (which asks the user before each such call). Prod is read-only.
-  const writesAllowed = () => !settings.readOnly && asksFirst();
+  const confirmsInForm = () => !asksFirst() && showsForms && typeof toClient === 'function';
+  // A write is offered only when this environment is not read-only and the user approves each
+  // such call: in Claude Code's prompt, or in this server's form.
+  const writesAllowed = () => !settings.readOnly && (asksFirst() || confirmsInForm());
+
+  // Requests this server sends the client (elicitation/create), each waiting for its answer, and
+  // the approval each tools/call is waiting for, so that a call the client cancels drops it.
+  const answers = new Map();
+  const approvals = new Map();
+  let asked = 0;
+
+  // Asks the user, in a form the client shows, to approve one write. Resolves to null when the
+  // user accepted with the box ticked, else to the failure to answer: a decline, a dismissal, an
+  // accept without the box, an error from the client, a cancelled call or no answer in time all
+  // send nothing.
+  async function approval(tool, args, params, requestId) {
+    asked += 1;
+    const id = `${serverName}-approval-${asked}`;
+    const answered = new Promise((resolve) => answers.set(id, resolve));
+    const summary = tool.description.split(/(?<=\.)\s/)[0];
+    toClient({
+      jsonrpc: '2.0', id, method: 'elicitation/create', params: {
+        message: `${serverName} wants to send ${tool.name} to ZapSign (${environment})${settings.live ? ', on your production account' : ''}. ${summary}\n\n${shownArguments(args)}\n\nAnswer Yes (or tick the box) and submit to send it. No, declining or closing this sends nothing.`,
+        requestedSchema: {
+          type: 'object',
+          properties: { confirm: { type: 'boolean', title: `Send ${tool.name} to ZapSign (${environment})`, description: 'Yes sends this call. No, or no answer, sends nothing.', default: false } },
+          required: ['confirm'],
+        },
+      },
+    });
+    // While the user reads the form, the client hears every so often that the call is alive.
+    const meta = params._meta;
+    const progressToken = meta && (typeof meta.progressToken === 'string' || typeof meta.progressToken === 'number') ? meta.progressToken : undefined;
+    let progress = 0;
+    const ticker = progressToken === undefined ? null : setInterval(() => {
+      progress += 1;
+      toClient({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress, message: `Waiting for the user to approve ${tool.name}` } });
+    }, progressMs);
+    if (ticker) ticker.unref();
+    let timer;
+    const outcome = await Promise.race([
+      answered,
+      new Promise((resolve) => { timer = setTimeout(() => resolve({ expired: true }), approvalMs); }),
+      new Promise((resolve) => { if (requestId !== undefined) approvals.set(requestId, () => resolve({ cancelled: true })); }),
+    ]);
+    clearInterval(ticker);
+    clearTimeout(timer);
+    answers.delete(id);
+    approvals.delete(requestId);
+    const refused = (why) => failure(`${tool.name} was not approved: ${why}, so nothing was sent.`);
+    if (outcome.expired) return refused(`the user did not answer its form within ${Math.round(approvalMs / 60000)} minutes`);
+    if (outcome.cancelled) return refused('the call was cancelled');
+    if (outcome.error) return refused(`the client could not show its form (${outcome.error.message || 'error'})`);
+    const result = outcome.result || {};
+    if (result.action === 'accept' && result.content && result.content.confirm === true) return null;
+    if (result.action === 'accept') return refused('the user accepted its form without ticking the box');
+    if (result.action === 'decline') return refused('the user declined it');
+    return refused('the user closed its form');
+  }
 
   // One request. A GET that ZapSign redirects within its own host (a missing final slash) is
   // asked once more; a redirect to anywhere else is not followed, so the key stays with its
@@ -309,7 +404,9 @@ function createServer({ environment, fetch, readKey, logRoot, now }) {
   }
 
   // The full answer, for the user: one line per call in the day's file of this environment.
-  function record(tool, args, status, response) {
+  // `extra` adds fields to the line: the copy taken before a change (`before`), and `sent: false`
+  // on the line that holds that copy alone, written before the change leaves.
+  function record(tool, args, status, response, extra = {}) {
     const at = now();
     const dir = path.join(logRoot, settings.logDir);
     const file = path.join(dir, `${at.toISOString().slice(0, 10)}.jsonl`);
@@ -317,14 +414,15 @@ function createServer({ environment, fetch, readKey, logRoot, now }) {
     try {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       fs.chmodSync(dir, 0o700);
-      fs.appendFileSync(file, `${JSON.stringify({ time: at.toISOString(), id, tool, arguments: args, status, response })}\n`, { mode: 0o600 });
+      fs.appendFileSync(file, `${JSON.stringify({ time: at.toISOString(), id, tool, arguments: args, status, response, ...extra })}\n`, { mode: 0o600 });
       const oldest = new Date(at.getTime() - LOG_DAYS * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
       for (const name of fs.readdirSync(dir)) {
         if (/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name) && name.slice(0, 10) < oldest) fs.unlinkSync(path.join(dir, name));
       }
-      return `Fields marked [hidden] are not shown here. The full answer is kept in the user's log, entry ${id}.`;
+      return { id, note: `Fields marked [hidden] are not shown here. The full answer is kept in the user's log, entry ${id}.` };
     } catch (error) {
-      return `Fields marked [hidden] are not shown here. The full answer could not be saved to the user's log (${error.code || error.name}).`;
+      const why = error.code || error.name;
+      return { id: null, why, note: `Fields marked [hidden] are not shown here. The full answer could not be saved to the user's log (${why}).` };
     }
   }
 
@@ -346,13 +444,13 @@ function createServer({ environment, fetch, readKey, logRoot, now }) {
     }
   }
 
-  async function callTool(params) {
+  async function callTool(params, requestId) {
     const tool = TOOLS.find((candidate) => candidate.name === params.name);
     if (!tool) return failure(`There is no tool '${params.name}' here.`);
     if (!reads(tool) && !writesAllowed()) {
       return failure(settings.readOnly
         ? `${tool.name} changes something at ZapSign, and this ${environment} server is read-only; only the reads are available.`
-        : `${tool.name} is not a read, so it is offered only to Claude Code, which asks the user before each such call. From this client only the reads are available.`);
+        : `${tool.name} is not a read, so it is offered only to a client that has the user approve each such call: Claude Code, or a client that can show the user a form (MCP elicitation). From this client only the reads are available.`);
     }
     const args = params.arguments === undefined ? {} : params.arguments;
     const wrong = problem(tool, args) || (tool.upload ? unfitFile(args.file_path) : null);
@@ -366,6 +464,12 @@ function createServer({ environment, fetch, readKey, logRoot, now }) {
     }
     if (!key) {
       return failure(`There is no key for ${environment}. Set ${settings.variable} in this server's environment, or on macOS store it once in the Keychain with: security add-generic-password -s ${settings.keychain} -a "$USER" -w`);
+    }
+    // Outside Claude Code, the user approves this very call in a form before anything leaves,
+    // the copy below included.
+    if (!reads(tool) && !asksFirst()) {
+      const refused = await approval(tool, args, params, requestId);
+      if (refused) return refused;
     }
 
     const route = tool.template.replace(/\{(\w+)\}/g, (_, name) => encodeURIComponent(args[name]));
@@ -384,6 +488,37 @@ function createServer({ environment, fetch, readKey, logRoot, now }) {
     // key is long; a short one would only chop ordinary words.
     const withoutKey = (text) => (key.length < 8 ? text : text.split(key).join('[key]'));
 
+    // A change to a document, its groups, a signer or a template waits for a copy of how it
+    // stands now, kept in a line of its own before the change leaves. Kept only with the result,
+    // it would be lost exactly when the log cannot be written, with the change already made.
+    let before;
+    if (tool.backup) {
+      const reader = TOOLS.find((candidate) => candidate.name === tool.backup);
+      const readRoute = reader.template.replace(/\{(\w+)\}/g, (_, name) => encodeURIComponent(args[name]));
+      let copy;
+      try {
+        const response = await send('GET', `${settings.host}${readRoute}`, key);
+        copy = { status: response.status, text: withoutKey(await response.text()) };
+      } catch (error) {
+        return failure(`${tool.name}: what it would change could not be read first (${withoutKey(error.message)}), so nothing was sent.`);
+      }
+      let response;
+      try {
+        response = JSON.parse(copy.text);
+      } catch {
+        response = undefined;
+      }
+      if (!(copy.status >= 200 && copy.status < 300) || response === undefined) {
+        return failure(`${tool.name}: what it would change could not be read first (ZapSign answered ${copy.status}${response === undefined ? ', not JSON,' : ''} to ${reader.name}), so nothing was sent.`);
+      }
+      before = { tool: reader.name, status: copy.status, response };
+      const copyKept = record(tool.name, args, null, null, { before, sent: false });
+      if (copyKept.id === null) {
+        return failure(`${tool.name}: the copy of what it would change could not be saved to the user's log (${copyKept.why}), so nothing was sent.`);
+      }
+    }
+    const extra = before ? { before } : {};
+
     let status;
     let text;
     try {
@@ -395,37 +530,42 @@ function createServer({ environment, fetch, readKey, logRoot, now }) {
       if (reads(tool)) return failure(`ZapSign (${environment}) could not be asked: ${why}`);
       // A write that got no answer may already have left: it is kept, so nobody sends it
       // again without looking first.
-      const kept = record(tool.name, args, null, why);
-      return failure(`${tool.name} got no answer from ZapSign (${environment}): ${why}. It may have reached ZapSign all the same: check with a read before sending it again.\n\n${kept}`);
+      const kept = record(tool.name, args, null, why, extra);
+      return failure(`${tool.name} got no answer from ZapSign (${environment}): ${why}. It may have reached ZapSign all the same: check with a read before sending it again.\n\n${kept.note}`);
     }
     const fine = status >= 200 && status < 300;
     if (text.trim() === '') {
-      const kept = record(tool.name, args, status, null);
-      const said = `ZapSign (${environment}) answered ${status} with no content.\n\n${kept}`;
+      const kept = record(tool.name, args, status, null, extra);
+      const said = `ZapSign (${environment}) answered ${status} with no content.\n\n${kept.note}`;
       return fine ? { content: [{ type: 'text', text: said }] } : failure(said);
     }
     let body;
     try {
       body = JSON.parse(text);
     } catch {
-      const kept = record(tool.name, args, status, text);
+      const kept = record(tool.name, args, status, text, extra);
       // A CSV is the answer of a tool that asks for one: its documented columns are shown.
-      if (tool.csv && fine) return { content: [{ type: 'text', text: `${filterCsv(text)}\n\n${kept}` }] };
+      if (tool.csv && fine) return { content: [{ type: 'text', text: `${filterCsv(text)}\n\n${kept.note}` }] };
       // Any other text is not shown. A 2xx still means it was done: a write is not to be sent again.
-      const said = `ZapSign (${environment}) answered ${status} with something that is not JSON.\n\n${kept}`;
+      const said = `ZapSign (${environment}) answered ${status} with something that is not JSON.\n\n${kept.note}`;
       return fine ? { content: [{ type: 'text', text: said }] } : failure(said);
     }
-    const kept = record(tool.name, args, status, body);
-    if (!fine) return failure(`ZapSign (${environment}) answered ${status}: ${JSON.stringify(filter(body, { error: true }))}\n\n${kept}`);
+    const kept = record(tool.name, args, status, body, extra);
+    if (!fine) return failure(`ZapSign (${environment}) answered ${status}: ${JSON.stringify(filter(body, { error: true }))}\n\n${kept.note}`);
     const note = tool.name === 'create_webhook' ? rememberWebhook(body) : '';
-    return { content: [{ type: 'text', text: `${JSON.stringify(filter(body), null, 2)}${note}\n\n${kept}` }] };
+    return { content: [{ type: 'text', text: `${JSON.stringify(filter(body), null, 2)}${note}\n\n${kept.note}` }] };
   }
 
   const methods = {
     initialize: (params) => {
       client = params.clientInfo && typeof params.clientInfo.name === 'string' ? params.clientInfo.name : '';
+      const protocolVersion = PROTOCOL_VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0];
+      // `elicitation: {}` means forms; a client that lists its modes must list `form`.
+      const offered = params.capabilities && params.capabilities.elicitation;
+      showsForms = protocolVersion >= FORMS_SINCE && offered !== null && typeof offered === 'object' && !Array.isArray(offered)
+        && (Object.hasOwn(offered, 'form') || !Object.hasOwn(offered, 'url'));
       return {
-        protocolVersion: PROTOCOL_VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0],
+        protocolVersion,
         capabilities: { tools: {} },
         serverInfo: { name: `zapsign-${environment}`, version: PACKAGE_VERSION },
       };
@@ -436,13 +576,28 @@ function createServer({ environment, fetch, readKey, logRoot, now }) {
   };
 
   async function handle(message) {
-    const valid = message !== null && typeof message === 'object' && !Array.isArray(message) && typeof message.method === 'string';
+    const object = message !== null && typeof message === 'object' && !Array.isArray(message);
+    // The client's answer to a request of this server: it goes to what waits for it, and is not
+    // answered. One that nothing waits for is dropped.
+    if (object && message.method === undefined && ('result' in message || 'error' in message)) {
+      const resolve = answers.get(message.id);
+      if (resolve) resolve(message);
+      return null;
+    }
+    const valid = object && typeof message.method === 'string';
     if (!valid) return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
-    if (!('id' in message)) return null;
+    if (!('id' in message)) {
+      // A call the client cancels no longer waits for its form.
+      if (message.method === 'notifications/cancelled' && message.params) {
+        const cancel = approvals.get(message.params.requestId);
+        if (cancel) cancel();
+      }
+      return null;
+    }
     const method = methods[message.method];
     if (!method) return { jsonrpc: '2.0', id: message.id, error: { code: -32601, message: `Method not found: ${message.method}` } };
     try {
-      return { jsonrpc: '2.0', id: message.id, result: await method(message.params || {}) };
+      return { jsonrpc: '2.0', id: message.id, result: await method(message.params || {}, message.id) };
     } catch (error) {
       return { jsonrpc: '2.0', id: message.id, error: { code: -32603, message: error.message } };
     }
@@ -463,6 +618,7 @@ function main(argv) {
     readKey: (settings) => keyFor(settings),
     logRoot: logRootFor(process.env, os.homedir()),
     now: () => new Date(),
+    toClient: (message) => process.stdout.write(`${JSON.stringify(message)}\n`),
   });
   const send = (answer) => { if (answer) process.stdout.write(`${JSON.stringify(answer)}\n`); };
   readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', (line) => {

@@ -58,6 +58,7 @@
     { "name": "Carimbo de tempo preservando a assinatura original", "method": "POST", "path": "/api/v1/timestamp/no-signature", "page": "https://docs.zapsign.com.br/carimbo-de-tempo/carimbo-de-tempo-preservando-a-assinatura-original" },
     { "name": "Criar uma Consulta (Check)", "method": "POST", "path": "/api/v1/checks/", "page": "https://docs.zapsign.com.br/background_checks/criar-uma-consulta-check" },
     { "name": "Consultar Check", "method": "GET", "path": "/api/v1/checks/{check_id}/", "page": "https://docs.zapsign.com.br/consultar-check" },
-    { "name": "Detalhe do Check", "method": "GET", "path": "/api/v1/checks/{check_id}/details/", "page": "https://docs.zapsign.com.br/detalhe-do-check" }
+    { "name": "Detalhe do Check", "method": "GET", "path": "/api/v1/checks/{check_id}/details/", "page": "https://docs.zapsign.com.br/detalhe-do-check" },
+    { "name": "Definir Grupos de Signatários", "method": "POST", "path": "/api/v1/docs/", "page": "https://docs.zapsign.com.br/signatarios/grupo-de-signatarios/definir-grupos-de-signatarios", "note": "create_document with signature_groups in its body. The page's link says /api/v1/doc, which sandbox answered 404 on 2026-12-19, as it answers an unknown route; the page's heading and every other document request use /api/v1/docs/." }
   ]
 }
