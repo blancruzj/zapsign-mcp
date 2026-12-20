@@ -60,7 +60,7 @@ Pick one:
   repository by GitHub Actions and goes live only after its maintainer approves it with 2FA.
 - **As a VS Code plugin** (both servers at once, like the Claude Code plugin):
 
-  [![Install the zapsign-mcp plugin in VS Code](https://img.shields.io/badge/VS_Code-Install_the_zapsign--mcp_plugin-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode%3A%2F%2Fchat-plugin%2Finstall%3Fsource%3Dblancruzj%252Fzapsign-mcp%26plugin%3Dzapsign-mcp)
+  [![Install the zapsign-mcp plugin in VS Code](https://img.shields.io/badge/VS_Code-Install_the_zapsign--mcp_plugin-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode%3A%2F%2Fchat-plugin%2Finstall%3Fsource%253Dblancruzj%252Fzapsign-mcp%2526plugin%253Dzapsign-mcp)
 
   VS Code reads this repository's plugin as it is (agent plugins, in preview): turn on
   `chat.plugins.enabled` in its settings first. Each write asks with a form.
