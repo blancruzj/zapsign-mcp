@@ -1100,3 +1100,270 @@ test('glama.json names as maintainer the owner of the repository', () => {
 test('the README points to truora-mcp, the server for Truora', () => {
   assert.ok(fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8').includes('(https://github.com/blancruzj/truora-mcp)'));
 });
+
+// Clients other than Claude Code that can show the user a form (MCP elicitation): before each
+// write the server sends one, and only an accepted form with its box ticked lets the write go.
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+const formClient = async (over = {}, { capabilities = { elicitation: {} }, protocolVersion = '2025-06-18', name = 'Visual Studio Code' } = {}) => {
+  const out = [];
+  const asked = [];
+  const server = quiet({
+    readKey: () => 'k-123456789',
+    toClient: (message) => out.push(message),
+    fetch: async (url, init) => { asked.push(`${init.method} ${url}`); return reply(200, init.method === 'GET' ? DOC : { ok: true })(); },
+    ...over,
+  });
+  await call(server, 'initialize', { protocolVersion, capabilities, clientInfo: { name, version: '1' } });
+  return { server, out, asked };
+};
+const forms = (out) => out.filter((message) => message.method === 'elicitation/create');
+const answer = (server, form, result) => server.handle({ jsonrpc: '2.0', id: form.id, result });
+const WRITE_NAMES = TOOLS.filter((row) => row.method !== 'GET').map((row) => row.name).sort();
+
+test('a client that can show a form is offered every write in sandbox, and still only the reads in prod', async () => {
+  const sandbox = await formClient();
+  const listed = (await call(sandbox.server, 'tools/list')).result.tools.map((row) => row.name);
+  assert.equal(listed.length, TOOLS.length);
+  const prod = await formClient({ environment: 'prod' });
+  const prodListed = (await call(prod.server, 'tools/list')).result.tools.map((row) => row.name);
+  assert.deepEqual(prodListed.sort(), READS.map(([name]) => name).sort());
+});
+
+for (const [why, options] of [
+  ['declares elicitation for links only', { capabilities: { elicitation: { url: {} } } }],
+  ['declares elicitation as something other than an object', { capabilities: { elicitation: true } }],
+  ['speaks a protocol older than elicitation', { protocolVersion: '2025-03-26' }],
+  ['declares no elicitation', { capabilities: {} }],
+]) {
+  test(`a client that ${why} is offered the reads only`, async () => {
+    const { server, out } = await formClient({}, options);
+    const listed = (await call(server, 'tools/list')).result.tools.map((row) => row.name);
+    assert.deepEqual(listed.sort(), READS.map(([name]) => name).sort());
+    const r = await tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
+    assert.equal(r.result.isError, true);
+    assert.deepEqual(forms(out), []);
+  });
+}
+
+test('elicitation that lists its modes counts when it lists forms', async () => {
+  const { server } = await formClient({}, { capabilities: { elicitation: { form: {}, url: {} } } });
+  assert.equal((await call(server, 'tools/list')).result.tools.length, TOOLS.length);
+});
+
+test('a write waits for its form: nothing leaves until the user ticks the box and accepts', async () => {
+  const { server, out, asked } = await formClient();
+  const pending = tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: { name: 'Ana Pérez', email: 'ana@example.com' } });
+  await settle();
+  const [form] = forms(out);
+  assert.ok(form, 'no form was sent');
+  assert.deepEqual(asked, [], 'something left before the user answered');
+  assert.match(form.params.message, /zapsign-sandbox wants to send add_signer to ZapSign \(sandbox\)/);
+  assert.match(form.params.message, /Adds a signer to a document\./);
+  assert.match(form.params.message, /ana@example\.com/);
+  assert.ok(form.params.message.includes(DOC_TOKEN));
+  assert.deepEqual(form.params.requestedSchema.required, ['confirm']);
+  assert.equal(form.params.requestedSchema.properties.confirm.type, 'boolean');
+  assert.equal(await answer(server, form, { action: 'accept', content: { confirm: true } }), null);
+  const r = await pending;
+  assert.equal(r.result.isError, undefined);
+  assert.deepEqual(asked, [`POST https://sandbox.api.zapsign.com.br/api/v1/docs/${DOC_TOKEN}/add-signer/`]);
+});
+
+test('the form comes before the copy a change keeps: a declined change reads nothing', async () => {
+  const { server, out, asked } = await formClient();
+  const pending = tool(server, 'delete_document', { doc_token: DOC_TOKEN });
+  await settle();
+  assert.deepEqual(asked, []);
+  await answer(server, forms(out)[0], { action: 'decline' });
+  assert.equal((await pending).result.isError, true);
+  assert.deepEqual(asked, []);
+});
+
+test('an approved change still keeps its copy first', async () => {
+  const { server, out, asked } = await formClient();
+  const pending = tool(server, 'delete_document', { doc_token: DOC_TOKEN });
+  await settle();
+  await answer(server, forms(out)[0], { action: 'accept', content: { confirm: true } });
+  assert.equal((await pending).result.isError, undefined);
+  assert.deepEqual(asked.map((line) => line.split(' ')[0]), ['GET', 'DELETE']);
+});
+
+for (const [why, result, said] of [
+  ['the user declines', { action: 'decline' }, /the user declined it/],
+  ['the user closes the form', { action: 'cancel' }, /the user closed its form/],
+  ['the user accepts without ticking the box', { action: 'accept', content: { confirm: false } }, /without ticking the box/],
+  ['the user accepts an empty form', { action: 'accept' }, /without ticking the box/],
+  ['the box holds text instead of true', { action: 'accept', content: { confirm: 'true' } }, /without ticking the box/],
+]) {
+  test(`when ${why}, nothing is sent and the agent is told`, async () => {
+    const { server, out, asked } = await formClient();
+    const pending = tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
+    await settle();
+    await answer(server, forms(out)[0], result);
+    const r = await pending;
+    assert.equal(r.result.isError, true);
+    assert.match(r.result.content[0].text, said);
+    assert.match(r.result.content[0].text, /nothing was sent/);
+    assert.deepEqual(asked, []);
+  });
+}
+
+test('when the client answers the form with an error, nothing is sent', async () => {
+  const { server, out, asked } = await formClient();
+  const pending = tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
+  await settle();
+  assert.equal(await server.handle({ jsonrpc: '2.0', id: forms(out)[0].id, error: { code: -32602, message: 'unsupported' } }), null);
+  const r = await pending;
+  assert.match(r.result.content[0].text, /could not show its form \(unsupported\)/);
+  assert.deepEqual(asked, []);
+});
+
+test('when the user does not answer in time, nothing is sent, also if the form is accepted later', async () => {
+  const { server, out, asked } = await formClient({ approvalMs: 20 });
+  const pending = tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
+  const r = await pending;
+  assert.match(r.result.content[0].text, /did not answer its form/);
+  await answer(server, forms(out)[0], { action: 'accept', content: { confirm: true } });
+  await settle();
+  assert.deepEqual(asked, []);
+});
+
+test('a call the client cancels drops its form: an accept that comes after sends nothing', async () => {
+  const { server, out, asked } = await formClient();
+  const pending = server.handle({ jsonrpc: '2.0', id: 41, method: 'tools/call', params: { name: 'add_signer', arguments: { doc_token: DOC_TOKEN, body: BODY } } });
+  await settle();
+  assert.equal(await server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 41, reason: 'user stopped' } }), null);
+  const r = await pending;
+  assert.match(r.result.content[0].text, /the call was cancelled/);
+  await answer(server, forms(out)[0], { action: 'accept', content: { confirm: true } });
+  await settle();
+  assert.deepEqual(asked, []);
+});
+
+test('while the form waits, the client hears progress on the token of its call, and no more once answered', async () => {
+  const { server, out } = await formClient({ progressMs: 5 });
+  const pending = call(server, 'tools/call', { name: 'add_signer', arguments: { doc_token: DOC_TOKEN, body: BODY }, _meta: { progressToken: 'p-1' } });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  const ticks = out.filter((message) => message.method === 'notifications/progress');
+  assert.ok(ticks.length >= 2, `${ticks.length} progress notifications`);
+  assert.ok(ticks.every((tick) => tick.params.progressToken === 'p-1' && !('id' in tick)));
+  assert.deepEqual(ticks.map((tick) => tick.params.progress), ticks.map((tick, index) => index + 1));
+  await answer(server, forms(out)[0], { action: 'decline' });
+  await pending;
+  const count = out.length;
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(out.length, count);
+});
+
+test('without a progress token, the form waits in silence', async () => {
+  const { server, out } = await formClient({ progressMs: 5 });
+  const pending = tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.deepEqual(out.filter((message) => message.method === 'notifications/progress'), []);
+  await answer(server, forms(out)[0], { action: 'decline' });
+  await pending;
+});
+
+test('two writes at once get a form each, and each answer goes to its own', async () => {
+  const { server, out, asked } = await formClient();
+  const first = tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: { name: 'one' } });
+  const second = tool(server, 'resend_notifications', { doc_token: DOC_TOKEN });
+  await settle();
+  const [a, b] = forms(out);
+  assert.notEqual(a.id, b.id);
+  await answer(server, b, { action: 'accept', content: { confirm: true } });
+  await answer(server, a, { action: 'decline' });
+  assert.equal((await first).result.isError, true);
+  assert.equal((await second).result.isError, undefined);
+  assert.deepEqual(asked, [`POST https://sandbox.api.zapsign.com.br/api/v1/docs/${DOC_TOKEN}/resend-notifications-bulk/`]);
+});
+
+test('a long text is cut short in the form, never sent whole to the dialog', async () => {
+  const { server, out } = await formClient();
+  const pending = tool(server, 'create_document', { body: { name: 'Big', base64_pdf: 'A'.repeat(50000) } });
+  await settle();
+  const { message } = forms(out)[0].params;
+  assert.ok(message.length < 4000, `${message.length} characters`);
+  assert.match(message, /more characters/);
+  await answer(server, forms(out)[0], { action: 'decline' });
+  await pending;
+});
+
+test('a write without a key asks nothing: the form comes only when the call could go', async () => {
+  const { server, out } = await formClient({ readKey: () => '' });
+  const r = await tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
+  assert.match(r.result.content[0].text, /There is no key/);
+  assert.deepEqual(forms(out), []);
+});
+
+test('Claude Code gets no form, even when it declares elicitation: its own prompt asks', async () => {
+  const { server, out, asked } = await formClient({}, { name: 'claude-code' });
+  const r = await tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
+  assert.equal(r.result.isError, undefined);
+  assert.deepEqual(forms(out), []);
+  assert.equal(asked.length, 1);
+});
+
+test('without a way to write to the client, a client that declares forms is offered the reads only', async () => {
+  const server = quiet();
+  await call(server, 'initialize', { protocolVersion: '2025-06-18', capabilities: { elicitation: {} }, clientInfo: { name: 'Cursor', version: '1' } });
+  assert.equal((await call(server, 'tools/list')).result.tools.length, READS.length);
+});
+
+test('an answer to a request this server never sent is dropped without a reply', async () => {
+  const { server } = await formClient();
+  assert.equal(await server.handle({ jsonrpc: '2.0', id: 'nobody', result: { action: 'accept', content: { confirm: true } } }), null);
+});
+
+test('the real command sends the form on its own output and acts on the answer read from its input', async () => {
+  const { spawn } = require('node:child_process');
+  const root = temp('zs-real-');
+  const child = spawn(process.execPath, [SERVER, 'sandbox'], {
+    env: { ...withoutKeys, XDG_STATE_HOME: root, ZAPSIGN_SANDBOX_TOKEN: 'k-not-a-real-token' }, stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  const lines = [];
+  let buffered = '';
+  // Waits for a line of the server's output, for 5 seconds at most: a broken server fails the
+  // test instead of holding it.
+  const seen = (check) => new Promise((resolve, reject) => {
+    const until = Date.now() + 5000;
+    const look = () => {
+      const found = lines.find(check);
+      if (found) resolve(found);
+      else if (Date.now() > until) { child.kill(); reject(new Error('the server did not write the line expected')); }
+      else setTimeout(look, 5);
+    };
+    look();
+  });
+  child.stdout.on('data', (chunk) => {
+    buffered += chunk;
+    let at;
+    while ((at = buffered.indexOf('\n')) >= 0) { lines.push(JSON.parse(buffered.slice(0, at))); buffered = buffered.slice(at + 1); }
+  });
+  const write = (message) => child.stdin.write(`${JSON.stringify(message)}\n`);
+  write({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: { elicitation: {} }, clientInfo: { name: 'Cursor', version: '1' } } });
+  await seen((line) => line.id === 1);
+  write({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  const list = await seen((line) => line.id === 2);
+  assert.equal(list.result.tools.length, TOOLS.length);
+  // Declined, so nothing goes to ZapSign: the test never reaches the network.
+  write({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'resend_notifications', arguments: { doc_token: DOC_TOKEN } } });
+  const form = await seen((line) => line.method === 'elicitation/create');
+  assert.match(form.params.message, /resend_notifications/);
+  write({ jsonrpc: '2.0', id: form.id, result: { action: 'decline' } });
+  const done = await seen((line) => line.id === 3);
+  assert.equal(done.result.isError, true);
+  assert.match(done.result.content[0].text, /the user declined it, so nothing was sent/);
+  assert.deepEqual(fs.readdirSync(root), []);
+  child.stdin.end();
+  await new Promise((resolve) => child.on('close', resolve));
+});
+
+// Cursor's sandbox file (~/.cursor/sandbox.json): the agent asks before reading outside the
+// project, and its sandboxed commands cannot reach the hosts that the Claude Code example closes.
+test('the Cursor example keeps reads in the project and denies the hosts the Claude Code example denies', () => {
+  const cursor = readJson('examples/cursor-sandbox.json');
+  assert.equal(cursor.readBoundary, 'workspace');
+  assert.deepEqual(cursor.networkPolicy.deny, readJson('examples/claude-settings.json').sandbox.network.deniedDomains);
+  assert.deepEqual(Object.keys(cursor).sort(), ['networkPolicy', 'readBoundary']);
+});

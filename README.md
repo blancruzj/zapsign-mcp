@@ -5,9 +5,10 @@ working with an AI agent without handing it your signers' personal data:
 
 - **48 tools**: every request of ZapSign's public Postman collection plus the ones its documentation adds
   (documents, signers, templates, webhooks, users, plan, background checks, partner accounts).
-- **Reads run freely, writes ask every time.** A tool that changes something carries Claude Code's
+- **Reads run freely, writes ask every time.** In Claude Code, a tool that changes something carries the
   `anthropic/requiresUserInteraction` mark, so Claude Code asks before every call in any permission mode.
-  Other clients are offered the reads only.
+  In Cursor, VS Code and any client that shows MCP forms (elicitation), the server sends a form before every
+  write and sends nothing to ZapSign unless you tick its box and accept. Other clients get the reads only.
 - **Production is read-only.** The `prod` server offers no write tool at all; `sandbox` has them all.
 - **A copy before each change.** Before a write changes or deletes a document, its signer groups, a signer
   or a template, the server reads it as it stands and keeps that copy in your log. If the copy cannot be
@@ -56,7 +57,8 @@ Pick one:
   after that. The version is pinned on purpose: a new release runs only when you change the number.
   Every version on [npm](https://www.npmjs.com/package/zapsign-mcp) from 1.0.1 on is built from this
   repository by GitHub Actions and goes live only after its maintainer approves it with 2FA.
-- **In Cursor or VS Code, reads only.** One click with the buttons in [Other clients](#other-clients).
+- **In Cursor or VS Code.** One click with the buttons in [Other clients](#other-clients); each write asks
+  with a form.
 - **From source.** Clone the repository and start the server with Node; update it with `git pull`.
 
   ```sh
@@ -236,9 +238,19 @@ WebFetch cannot reach the API. They do not stop:
 
 ## Other clients
 
-The server speaks plain MCP over stdio and works with any client. Only Claude Code honours the
-`requiresUserInteraction` mark, so any other client is offered the reads only, and a write it calls anyway
-is refused.
+The server speaks plain MCP over stdio and works with any client. How a write gets your approval depends
+on the client:
+
+- **Claude Code** asks with its own prompt, because the write carries the `requiresUserInteraction` mark.
+- **A client that shows MCP forms (elicitation)**, such as Cursor and VS Code, gets a form from the server
+  before each write. It names the server, the tool and its arguments, and has one box, "Send … to ZapSign
+  (sandbox)". The write goes only if you tick the box and accept. Declining, closing the form, leaving it
+  unanswered for 10 minutes or cancelling the call sends nothing. The form comes from the server, so
+  allowing the tool in the client ("Always allow", an allowlist) does not skip it. While the form waits, the
+  server tells the client every 10 seconds that the call is alive, so it is not dropped after a minute.
+- **Any other client** is offered the reads only, and a write it calls anyway is refused.
+
+Production stays read-only in every client.
 
 To add it to Cursor or VS Code in one click (each button adds one server, started from npm at this version):
 
@@ -250,9 +262,17 @@ To add it to Cursor or VS Code in one click (each button adds one server, starte
 - **The token.** The buttons put none in the client's settings. On macOS the server reads it from the
   Keychain ([step 1](#1-give-it-your-token)); elsewhere, add `ZAPSIGN_SANDBOX_TOKEN` or `ZAPSIGN_PROD_TOKEN`
   to the server's `env` after installing.
-- **The log.** These clients have no rule like those of [step 3](#3-add-the-permission-rules-and-the-sandbox),
-  so nothing keeps their agent's own file and shell tools out of the log folder, where the answers are
-  whole. Claude Code with the example settings is the setup that closes it.
+- **A mode that answers for you.** A client mode that answers questions on its own, such as VS Code's
+  Autopilot, may answer these forms too. Keep it off while you use the sandbox's writes.
+- **The log.** These clients have no rule like those of [step 3](#3-add-the-permission-rules-and-the-sandbox).
+  Keep their agent out of the log folder, where the answers are whole:
+  - Cursor: copy [`examples/cursor-sandbox.json`](examples/cursor-sandbox.json) to `~/.cursor/sandbox.json`
+    (or add its keys to yours). `"readBoundary": "workspace"` makes the agent ask before it reads a file
+    outside the project, and `networkPolicy.deny` keeps its sandboxed commands away from ZapSign's API.
+  - VS Code: its agent's file tools read only inside the workspace. Do not add the log folder to
+    `chat.additionalReadAccessFolders`, and turn on agent sandboxing for terminal commands.
+
+  Claude Code with the example settings is still the setup that closes it fully.
 
 ## Production writes
 

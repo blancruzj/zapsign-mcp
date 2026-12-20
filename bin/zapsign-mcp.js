@@ -4,10 +4,12 @@
 //
 // A GET is a read (the tools named get_… and list_…) and runs freely. Every other request
 // changes something at ZapSign, or sends it a file, and runs only after the user approves that
-// very call: it carries the mark that makes Claude Code ask each time, in any permission mode,
-// and no other client is offered it. Such a tool is named for what it does, starting with a
-// verb (create_, add_, update_, delete_…), so that a settings file can ask per verb too
-// (examples/claude-settings.json).
+// very call. In Claude Code it carries the mark that makes Claude Code ask each time, in any
+// permission mode. A client that can show the user a form (MCP elicitation, as Cursor and VS
+// Code do) is sent one for each such call, and only a form the user accepts with its box ticked
+// lets the call go. No other client is offered a write. Such a tool is named for what it does,
+// starting with a verb (create_, add_, update_, delete_…), so that a settings file can ask per
+// verb too (examples/claude-settings.json).
 //
 // Before a tool changes or deletes a document, its signer groups, a signer or a template
 // (`backup` in TOOLS), the server reads it as it stands, with the get_ tool of the same token,
@@ -59,6 +61,12 @@ const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const TIMEOUT_MS = 30000;
 const LOG_DAYS = 30;
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+// How long a write waits for the user to answer its form, and how often meanwhile the client
+// hears that the call is still alive (some clients give up on a silent call after a minute).
+const APPROVAL_MS = 10 * 60 * 1000;
+const PROGRESS_MS = 10 * 1000;
+// Elicitation came with this version of the protocol.
+const FORMS_SINCE = '2025-06-18';
 
 // What goes into the path of the request: a token is letters, digits and hyphens only, and an
 // email has no slash, question mark or hash, so neither can name another path, a query or a
@@ -283,18 +291,90 @@ const keyFor = (settings, env = process.env, platform = process.platform, keycha
   return platform === 'darwin' ? keychain(settings.keychain) : '';
 };
 
-function createServer({ environment, fetch, readKey, logRoot, now }) {
+// What the form of a write shows: the call's arguments, with each long text cut short (a PDF
+// in base64 runs to megabytes) and the whole cut at a size a dialog can show.
+const SHOWN_TEXT = 200;
+const SHOWN_ALL = 3000;
+function shownArguments(args) {
+  const text = JSON.stringify(args, (name, value) => (typeof value === 'string' && value.length > SHOWN_TEXT
+    ? `${value.slice(0, SHOWN_TEXT)}… [${value.length - SHOWN_TEXT} more characters]`
+    : value), 2);
+  return text.length > SHOWN_ALL ? `${text.slice(0, SHOWN_ALL)}\n… [${text.length - SHOWN_ALL} more characters]` : text;
+}
+
+function createServer({
+  environment, fetch, readKey, logRoot, now, toClient, approvalMs = APPROVAL_MS, progressMs = PROGRESS_MS,
+}) {
   if (!Object.hasOwn(ENVIRONMENTS, environment)) throw new Error(`unknown environment '${environment}'`);
   const settings = ENVIRONMENTS[environment];
+  const serverName = `zapsign-${environment}`;
 
   // Who is on the other end, as it said in `initialize`. Claude Code asks the user before a
-  // tool that carries the asks-first mark or matches an ask rule; another client has neither,
-  // so it is offered the reads only and a write it calls anyway is refused.
+  // tool that carries the asks-first mark or matches an ask rule. A client that declared form
+  // elicitation can show the user a form, so this server asks there itself. Another client has
+  // neither, so it is offered the reads only and a write it calls anyway is refused.
   let client = '';
+  let showsForms = false;
   const asksFirst = () => client === 'claude-code';
-  // A write is offered only when this environment is not read-only and the client is Claude
-  // Code (which asks the user before each such call). Prod is read-only.
-  const writesAllowed = () => !settings.readOnly && asksFirst();
+  const confirmsInForm = () => !asksFirst() && showsForms && typeof toClient === 'function';
+  // A write is offered only when this environment is not read-only and the user approves each
+  // such call: in Claude Code's prompt, or in this server's form. Prod is read-only.
+  const writesAllowed = () => !settings.readOnly && (asksFirst() || confirmsInForm());
+
+  // Requests this server sends the client (elicitation/create), each waiting for its answer, and
+  // the approval each tools/call is waiting for, so that a call the client cancels drops it.
+  const answers = new Map();
+  const approvals = new Map();
+  let asked = 0;
+
+  // Asks the user, in a form the client shows, to approve one write. Resolves to null when the
+  // user accepted with the box ticked, else to the failure to answer: a decline, a dismissal, an
+  // accept without the box, an error from the client, a cancelled call or no answer in time all
+  // send nothing.
+  async function approval(tool, args, params, requestId) {
+    asked += 1;
+    const id = `${serverName}-approval-${asked}`;
+    const answered = new Promise((resolve) => answers.set(id, resolve));
+    const summary = tool.description.split(/(?<=\.)\s/)[0];
+    toClient({
+      jsonrpc: '2.0', id, method: 'elicitation/create', params: {
+        message: `${serverName} wants to send ${tool.name} to ZapSign (${environment}). ${summary}\n\n${shownArguments(args)}\n\nTick the box and accept to send it. Declining or closing this sends nothing.`,
+        requestedSchema: {
+          type: 'object',
+          properties: { confirm: { type: 'boolean', title: `Send ${tool.name} to ZapSign (${environment})`, description: 'Tick to send this call. Nothing is sent otherwise.' } },
+          required: ['confirm'],
+        },
+      },
+    });
+    // While the user reads the form, the client hears every so often that the call is alive.
+    const meta = params._meta;
+    const progressToken = meta && (typeof meta.progressToken === 'string' || typeof meta.progressToken === 'number') ? meta.progressToken : undefined;
+    let progress = 0;
+    const ticker = progressToken === undefined ? null : setInterval(() => {
+      progress += 1;
+      toClient({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress, message: `Waiting for the user to approve ${tool.name}` } });
+    }, progressMs);
+    if (ticker) ticker.unref();
+    let timer;
+    const outcome = await Promise.race([
+      answered,
+      new Promise((resolve) => { timer = setTimeout(() => resolve({ expired: true }), approvalMs); }),
+      new Promise((resolve) => { if (requestId !== undefined) approvals.set(requestId, () => resolve({ cancelled: true })); }),
+    ]);
+    clearInterval(ticker);
+    clearTimeout(timer);
+    answers.delete(id);
+    approvals.delete(requestId);
+    const refused = (why) => failure(`${tool.name} was not approved: ${why}, so nothing was sent.`);
+    if (outcome.expired) return refused(`the user did not answer its form within ${Math.round(approvalMs / 60000)} minutes`);
+    if (outcome.cancelled) return refused('the call was cancelled');
+    if (outcome.error) return refused(`the client could not show its form (${outcome.error.message || 'error'})`);
+    const result = outcome.result || {};
+    if (result.action === 'accept' && result.content && result.content.confirm === true) return null;
+    if (result.action === 'accept') return refused('the user accepted its form without ticking the box');
+    if (result.action === 'decline') return refused('the user declined it');
+    return refused('the user closed its form');
+  }
 
   // One request. A GET that ZapSign redirects within its own host (a missing final slash) is
   // asked once more; a redirect to anywhere else is not followed, so the key stays with its
@@ -360,13 +440,13 @@ function createServer({ environment, fetch, readKey, logRoot, now }) {
     }
   }
 
-  async function callTool(params) {
+  async function callTool(params, requestId) {
     const tool = TOOLS.find((candidate) => candidate.name === params.name);
     if (!tool) return failure(`There is no tool '${params.name}' here.`);
     if (!reads(tool) && !writesAllowed()) {
       return failure(settings.readOnly
         ? `${tool.name} changes something at ZapSign, and this ${environment} server is read-only; only the reads are available.`
-        : `${tool.name} is not a read, so it is offered only to Claude Code, which asks the user before each such call. From this client only the reads are available.`);
+        : `${tool.name} is not a read, so it is offered only to a client that has the user approve each such call: Claude Code, or a client that can show the user a form (MCP elicitation). From this client only the reads are available.`);
     }
     const args = params.arguments === undefined ? {} : params.arguments;
     const wrong = problem(tool, args) || (tool.upload ? unfitFile(args.file_path) : null);
@@ -380,6 +460,12 @@ function createServer({ environment, fetch, readKey, logRoot, now }) {
     }
     if (!key) {
       return failure(`There is no key for ${environment}. Set ${settings.variable} in this server's environment, or on macOS store it once in the Keychain with: security add-generic-password -s ${settings.keychain} -a "$USER" -w`);
+    }
+    // Outside Claude Code, the user approves this very call in a form before anything leaves,
+    // the copy below included.
+    if (!reads(tool) && !asksFirst()) {
+      const refused = await approval(tool, args, params, requestId);
+      if (refused) return refused;
     }
 
     const route = tool.template.replace(/\{(\w+)\}/g, (_, name) => encodeURIComponent(args[name]));
@@ -469,8 +555,13 @@ function createServer({ environment, fetch, readKey, logRoot, now }) {
   const methods = {
     initialize: (params) => {
       client = params.clientInfo && typeof params.clientInfo.name === 'string' ? params.clientInfo.name : '';
+      const protocolVersion = PROTOCOL_VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0];
+      // `elicitation: {}` means forms; a client that lists its modes must list `form`.
+      const offered = params.capabilities && params.capabilities.elicitation;
+      showsForms = protocolVersion >= FORMS_SINCE && offered !== null && typeof offered === 'object' && !Array.isArray(offered)
+        && (Object.hasOwn(offered, 'form') || !Object.hasOwn(offered, 'url'));
       return {
-        protocolVersion: PROTOCOL_VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0],
+        protocolVersion,
         capabilities: { tools: {} },
         serverInfo: { name: `zapsign-${environment}`, version: PACKAGE_VERSION },
       };
@@ -481,13 +572,28 @@ function createServer({ environment, fetch, readKey, logRoot, now }) {
   };
 
   async function handle(message) {
-    const valid = message !== null && typeof message === 'object' && !Array.isArray(message) && typeof message.method === 'string';
+    const object = message !== null && typeof message === 'object' && !Array.isArray(message);
+    // The client's answer to a request of this server: it goes to what waits for it, and is not
+    // answered. One that nothing waits for is dropped.
+    if (object && message.method === undefined && ('result' in message || 'error' in message)) {
+      const resolve = answers.get(message.id);
+      if (resolve) resolve(message);
+      return null;
+    }
+    const valid = object && typeof message.method === 'string';
     if (!valid) return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
-    if (!('id' in message)) return null;
+    if (!('id' in message)) {
+      // A call the client cancels no longer waits for its form.
+      if (message.method === 'notifications/cancelled' && message.params) {
+        const cancel = approvals.get(message.params.requestId);
+        if (cancel) cancel();
+      }
+      return null;
+    }
     const method = methods[message.method];
     if (!method) return { jsonrpc: '2.0', id: message.id, error: { code: -32601, message: `Method not found: ${message.method}` } };
     try {
-      return { jsonrpc: '2.0', id: message.id, result: await method(message.params || {}) };
+      return { jsonrpc: '2.0', id: message.id, result: await method(message.params || {}, message.id) };
     } catch (error) {
       return { jsonrpc: '2.0', id: message.id, error: { code: -32603, message: error.message } };
     }
@@ -508,6 +614,7 @@ function main(argv) {
     readKey: (settings) => keyFor(settings),
     logRoot: logRootFor(process.env, os.homedir()),
     now: () => new Date(),
+    toClient: (message) => process.stdout.write(`${JSON.stringify(message)}\n`),
   });
   const send = (answer) => { if (answer) process.stdout.write(`${JSON.stringify(answer)}\n`); };
   readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', (line) => {
