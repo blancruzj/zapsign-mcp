@@ -4,7 +4,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "zapsign-mcp@1.1.0",
+        "zapsign-mcp@1.2.0",
         "sandbox"
       ]
     },
@@ -12,7 +12,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "zapsign-mcp@1.1.0",
+        "zapsign-mcp@1.2.0",
         "prod"
       ]
     }

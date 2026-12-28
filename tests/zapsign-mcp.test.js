@@ -68,9 +68,10 @@ test('the install buttons start this version for each environment, with no token
   assert.deepEqual(found.sort(), expected.sort());
 });
 
-test('a protocol version it does not know is answered with the newest it knows', async () => {
+test('a protocol version it does not know is answered with the newest legacy one it knows', async () => {
   const r = await call(quiet(), 'initialize', { protocolVersion: '1999-01-01', capabilities: {} });
-  assert.equal(r.result.protocolVersion, '2025-06-18');
+  assert.equal(r.result.protocolVersion, '2025-11-25');
+  assert.equal((await call(quiet(), 'initialize', { protocolVersion: '2025-11-25', capabilities: {} })).result.protocolVersion, '2025-11-25');
 });
 
 test('listing tools reaches neither ZapSign nor the Keychain', async () => {
@@ -1443,3 +1444,285 @@ test('the Cursor plugin and mcp.json start the Claude Code plugin\'s servers at 
   }
   assert.doesNotMatch(JSON.stringify(shared), /TOKEN|\$\{/);
 });
+
+// The modern protocol (2026-07-28): there is no initialize. Each request says its version, its
+// capabilities and its client in _meta, every result says what it is and who answered, and a
+// write's form comes back as the call's result; the client calls again with the user's answer.
+const MODERN = '2026-07-28';
+const modernMeta = ({ capabilities = { elicitation: { form: {} } }, name = 'Visual Studio Code', version = MODERN } = {}) => ({
+  'io.modelcontextprotocol/protocolVersion': version,
+  'io.modelcontextprotocol/clientCapabilities': capabilities,
+  ...(name === null ? {} : { 'io.modelcontextprotocol/clientInfo': { name, version: '1' } }),
+});
+const modernCall = (server, method, params = {}, meta = {}, id = 1) => call(server, method, { ...params, _meta: modernMeta(meta) }, id);
+const modernTool = (server, name, args, extra = {}, meta = {}, id = 1) => modernCall(server, 'tools/call', { name, arguments: args, ...extra }, meta, id);
+const modernServer = (over = {}) => {
+  const asked = [];
+  const out = [];
+  const server = quiet({
+    readKey: () => 'k-123456789',
+    toClient: (message) => out.push(message),
+    fetch: async (url, init) => { asked.push(`${init.method} ${url}`); return reply(200, init.method === 'GET' ? DOC : { ok: true })(); },
+    ...over,
+  });
+  return { server, asked, out };
+};
+const SERVER_INFO = 'io.modelcontextprotocol/serverInfo';
+const confirmOf = (r) => r.result.inputRequests.confirm;
+const approve = { confirm: { action: 'accept', content: { confirm: true } } };
+
+test('server/discover says what the server speaks, with or without initialize, in either era', async () => {
+  const { version } = require('../package.json');
+  for (const params of [{}, { _meta: modernMeta() }, { _meta: modernMeta({ version: '2099-01-01' }) }]) {
+    const r = await call(quiet(), 'server/discover', params);
+    assert.equal(r.result.resultType, 'complete');
+    assert.deepEqual(r.result.supportedVersions, [MODERN]);
+    assert.deepEqual(r.result.capabilities, { tools: {} });
+    assert.deepEqual(r.result._meta[SERVER_INFO], { name: 'zapsign-sandbox', version });
+    assert.ok(Number.isInteger(r.result.ttlMs) && r.result.ttlMs >= 0);
+    assert.equal(r.result.cacheScope, 'public');
+  }
+  const legacy = quiet();
+  await hello(legacy, { name: 'claude-code', version: '1' });
+  assert.deepEqual((await call(legacy, 'server/discover')).result.supportedVersions, [MODERN]);
+});
+
+test('a modern request in a version it does not speak gets UnsupportedProtocolVersion and sends nothing', async () => {
+  const r = await modernTool(quiet(), 'get_document', { doc_token: DOC_TOKEN }, {}, { version: '2099-01-01' });
+  assert.deepEqual(r.error, { code: -32022, message: 'Unsupported protocol version', data: { supported: [MODERN], requested: '2099-01-01' } });
+});
+
+test('a modern request without its capabilities is invalid', async () => {
+  const meta = modernMeta();
+  delete meta['io.modelcontextprotocol/clientCapabilities'];
+  const r = await call(quiet(), 'tools/list', { _meta: meta });
+  assert.equal(r.error.code, -32602);
+  assert.match(r.error.message, /clientCapabilities/);
+});
+
+test('a modern list needs no initialize, says it is complete, how long to keep it, and who answered', async () => {
+  const r = await modernCall(quiet(), 'tools/list');
+  assert.equal(r.result.resultType, 'complete');
+  assert.equal(r.result.tools.length, TOOLS.length);
+  assert.ok(Number.isInteger(r.result.ttlMs) && r.result.ttlMs > 0);
+  assert.equal(r.result.cacheScope, 'private');
+  assert.equal(r.result._meta[SERVER_INFO].name, 'zapsign-sandbox');
+});
+
+test('a modern list offers what the client can approve, in the order the legacy list has', async () => {
+  const names = async (meta) => (await modernCall(quiet(), 'tools/list', {}, meta)).result.tools.map((row) => row.name);
+  const legacy = (await call(await claude(), 'tools/list')).result.tools.map((row) => row.name);
+  assert.deepEqual(await names({}), legacy);
+  assert.deepEqual(await names({ capabilities: { elicitation: {} } }), legacy);
+  assert.deepEqual(await names({ capabilities: {}, name: 'claude-code' }), legacy);
+  assert.deepEqual(await names({ capabilities: {} }), READS.map(([name]) => name).filter((name) => legacy.includes(name)).sort((a, b) => legacy.indexOf(a) - legacy.indexOf(b)));
+  assert.deepEqual(await names({ capabilities: { elicitation: { url: {} } } }), await names({ capabilities: {} }));
+  assert.deepEqual(await names({ capabilities: { elicitation: {} }, name: null }), legacy);
+});
+
+test('the legacy results stay as they were: no resultType and no serverInfo in _meta', async () => {
+  const r = await call(await claude(), 'tools/list');
+  assert.equal(r.result.resultType, undefined);
+  assert.equal(r.result._meta, undefined);
+});
+
+test('ping and initialize are not modern methods', async () => {
+  assert.equal((await modernCall(quiet(), 'ping')).error.code, -32601);
+  assert.equal((await modernCall(quiet(), 'initialize', { protocolVersion: MODERN, capabilities: {} })).error.code, -32601);
+});
+
+test('a modern client that can approve nothing is told which capability a write needs, and nothing is sent', async () => {
+  const r = await modernTool(quiet(), 'add_signer', { doc_token: DOC_TOKEN, body: BODY }, {}, { capabilities: {} });
+  assert.equal(r.error.code, -32021);
+  assert.deepEqual(r.error.data, { requiredCapabilities: { elicitation: { form: {} } } });
+});
+
+test('a read-only environment still refuses a modern write as a tool error', async () => {
+  ENVIRONMENTS.prod.readOnly = true;
+  try {
+    const r = await modernTool(quiet({ environment: 'prod' }), 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
+    assert.equal(r.result.isError, true);
+    assert.match(r.result.content[0].text, /read-only/);
+  } finally {
+    delete ENVIRONMENTS.prod.readOnly;
+  }
+});
+
+test('a modern write answers with its form and sends nothing, not even a request to the client', async () => {
+  const { server, asked, out } = modernServer();
+  const r = await modernTool(server, 'add_signer', { doc_token: DOC_TOKEN, body: { name: 'Ana Pérez', email: 'ana@example.com' } });
+  assert.equal(r.result.resultType, 'input_required');
+  assert.equal(r.result._meta[SERVER_INFO].name, 'zapsign-sandbox');
+  assert.equal(typeof r.result.requestState, 'string');
+  const form = confirmOf(r);
+  assert.equal(form.method, 'elicitation/create');
+  assert.equal(form.params.mode, 'form');
+  assert.match(form.params.message, /zapsign-sandbox wants to send add_signer to ZapSign \(sandbox\)/);
+  assert.match(form.params.message, /ana@example\.com/);
+  assert.deepEqual(form.params.requestedSchema.required, ['confirm']);
+  assert.equal(form.params.requestedSchema.properties.confirm.type, 'boolean');
+  assert.equal(form.params.requestedSchema.properties.confirm.default, false);
+  assert.equal(r.result.ttlMs, undefined);
+  assert.deepEqual(asked, []);
+  assert.deepEqual(out, []);
+});
+
+test('called again with Yes and its state, the write goes once', async () => {
+  const { server, asked } = modernServer();
+  const args = { doc_token: DOC_TOKEN, body: BODY };
+  const first = await modernTool(server, 'add_signer', args);
+  const r = await modernTool(server, 'add_signer', args, { inputResponses: approve, requestState: first.result.requestState }, {}, 2);
+  assert.equal(r.result.resultType, 'complete');
+  assert.equal(r.result.isError, undefined);
+  assert.deepEqual(asked, [`POST https://sandbox.api.zapsign.com.br/api/v1/docs/${DOC_TOKEN}/add-signer/`]);
+});
+
+test('the same arguments in another order are the same call', async () => {
+  const { server, asked } = modernServer();
+  const first = await modernTool(server, 'add_signer', { doc_token: DOC_TOKEN, body: { a: 1, b: { c: 2, d: 3 } } });
+  const r = await modernTool(server, 'add_signer', { body: { b: { d: 3, c: 2 }, a: 1 }, doc_token: DOC_TOKEN }, { inputResponses: approve, requestState: first.result.requestState }, {}, 2);
+  assert.equal(r.result.isError, undefined);
+  assert.equal(asked.length, 1);
+});
+
+for (const [why, response, said] of [
+  ['the user declines', { action: 'decline' }, /the user declined it/],
+  ['the user closes the form', { action: 'cancel' }, /the user closed its form/],
+  ['the user answers No', { action: 'accept', content: { confirm: false } }, /without ticking the box/],
+  ['the user accepts an empty form', { action: 'accept' }, /without ticking the box/],
+  ['the answer holds text instead of true', { action: 'accept', content: { confirm: 'true' } }, /without ticking the box/],
+]) {
+  test(`modern: when ${why}, nothing is sent and the agent is told`, async () => {
+    const { server, asked } = modernServer();
+    const args = { doc_token: DOC_TOKEN, body: BODY };
+    const first = await modernTool(server, 'add_signer', args);
+    const r = await modernTool(server, 'add_signer', args, { inputResponses: { confirm: response }, requestState: first.result.requestState }, {}, 2);
+    assert.equal(r.result.resultType, 'complete');
+    assert.equal(r.result.isError, true);
+    assert.match(r.result.content[0].text, said);
+    assert.match(r.result.content[0].text, /nothing was sent/);
+    assert.deepEqual(asked, []);
+  });
+}
+
+test('an approval is good for one call only: used again, nothing more is sent', async () => {
+  const { server, asked } = modernServer();
+  const args = { doc_token: DOC_TOKEN, body: BODY };
+  const { requestState } = (await modernTool(server, 'add_signer', args)).result;
+  await modernTool(server, 'add_signer', args, { inputResponses: approve, requestState }, {}, 2);
+  const again = await modernTool(server, 'add_signer', args, { inputResponses: approve, requestState }, {}, 3);
+  assert.equal(again.result.isError, true);
+  assert.match(again.result.content[0].text, /already used once/);
+  assert.equal(asked.length, 1);
+});
+
+test('an approval for other arguments, another tool, a forged one or one from another process sends nothing', async () => {
+  const { server, asked } = modernServer();
+  const args = { doc_token: DOC_TOKEN, body: BODY };
+  const { requestState } = (await modernTool(server, 'add_signer', args)).result;
+  const [payload, mac] = requestState.split('.');
+  const forged = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+  forged.args = 'x';
+  const other = modernServer().server;
+  const otherState = (await modernTool(other, 'add_signer', args)).result.requestState;
+  for (const [name, callArgs, state, said] of [
+    ['add_signer', { doc_token: DOC_TOKEN, body: { other: true } }, requestState, /another call/],
+    ['delete_document', { doc_token: DOC_TOKEN }, requestState, /another call/],
+    ['add_signer', args, `${Buffer.from(JSON.stringify(forged)).toString('base64url')}.${mac}`, /does not come from this server/],
+    ['add_signer', args, 'not-a-state', /does not come from this server/],
+    ['add_signer', args, otherState, /does not come from this server/],
+  ]) {
+    const r = await modernTool(server, name, callArgs, { inputResponses: approve, requestState: state }, {}, 2);
+    assert.equal(r.result.isError, true, said.source);
+    assert.match(r.result.content[0].text, said);
+  }
+  assert.deepEqual(asked, []);
+});
+
+test('an approval older than the form may wait sends nothing', async () => {
+  let time = Date.parse('2026-12-28T12:00:00Z');
+  const { server, asked } = modernServer({ now: () => new Date(time) });
+  const args = { doc_token: DOC_TOKEN, body: BODY };
+  const { requestState } = (await modernTool(server, 'add_signer', args)).result;
+  time += 10 * 60 * 1000 + 1;
+  const r = await modernTool(server, 'add_signer', args, { inputResponses: approve, requestState }, {}, 2);
+  assert.match(r.result.content[0].text, /older than 10 minutes/);
+  assert.deepEqual(asked, []);
+});
+
+test('called again without the answer, the form is asked for again and nothing is sent', async () => {
+  const { server, asked } = modernServer();
+  const args = { doc_token: DOC_TOKEN, body: BODY };
+  const { requestState } = (await modernTool(server, 'add_signer', args)).result;
+  const r = await modernTool(server, 'add_signer', args, { requestState }, {}, 2);
+  assert.equal(r.result.resultType, 'input_required');
+  assert.notEqual(r.result.requestState, requestState);
+  const missing = await modernTool(server, 'add_signer', args, { inputResponses: {} }, {}, 3);
+  assert.equal(missing.result.resultType, 'input_required');
+  assert.deepEqual(asked, []);
+});
+
+test('modern: the form comes before the copy a change keeps, and an approved change still keeps it', async () => {
+  const { server, asked } = modernServer();
+  const args = { doc_token: DOC_TOKEN };
+  const { requestState } = (await modernTool(server, 'delete_document', args)).result;
+  assert.deepEqual(asked, []);
+  const r = await modernTool(server, 'delete_document', args, { inputResponses: approve, requestState }, {}, 2);
+  assert.equal(r.result.isError, undefined);
+  assert.deepEqual(asked.map((line) => line.split(' ')[0]), ['GET', 'DELETE']);
+});
+
+test('modern: the form of a production write says it acts on the production account', async () => {
+  const { server } = modernServer({ environment: 'prod' });
+  const r = await modernTool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
+  assert.match(confirmOf(r).params.message, /zapsign-prod wants to send add_signer to ZapSign \(prod\), on your production account/);
+});
+
+test('modern: Claude Code asks with its own prompt, so its write goes without a form', async () => {
+  const { server, asked } = modernServer();
+  const r = await modernTool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY }, {}, { name: 'claude-code' });
+  assert.equal(r.result.resultType, 'complete');
+  assert.equal(r.result.isError, undefined);
+  assert.equal(asked.length, 1);
+  const listed = (await modernCall(server, 'tools/list', {}, { name: 'claude-code' })).result.tools.find((row) => row.name === 'add_signer');
+  assert.equal(listed._meta['anthropic/requiresUserInteraction'], true);
+});
+
+test('modern: no form without a key', async () => {
+  const { server } = modernServer({ readKey: () => '' });
+  const r = await modernTool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
+  assert.equal(r.result.resultType, 'complete');
+  assert.equal(r.result.isError, true);
+  assert.match(r.result.content[0].text, /There is no key/);
+});
+
+test('a legacy form names its mode from 2025-11-25 on, and not before', async () => {
+  for (const [protocolVersion, mode] of [['2025-11-25', 'form'], ['2025-06-18', undefined]]) {
+    const { server, out } = await formClient({}, { protocolVersion });
+    const pending = tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
+    await settle();
+    assert.equal(forms(out)[0].params.mode, mode, protocolVersion);
+    await answer(server, forms(out)[0], { action: 'decline' });
+    await pending;
+  }
+});
+
+test('the real command, modern: it answers the probe, lists its tools and answers a write with its form, sending nothing', () => {
+  const meta = modernMeta();
+  const input = [
+    { jsonrpc: '2.0', id: 1, method: 'server/discover', params: { _meta: meta } },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list', params: { _meta: meta } },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { _meta: meta, name: 'add_signer', arguments: { doc_token: DOC_TOKEN, body: BODY } } },
+  ].map((message) => `${JSON.stringify(message)}\n`).join('');
+  const logs = temp('zs-state-');
+  const run = spawnSync(process.execPath, [SERVER, 'sandbox'], {
+    input, encoding: 'utf8', env: { ...withoutKeys, ZAPSIGN_SANDBOX_TOKEN: 'k-not-a-real-key', XDG_STATE_HOME: logs },
+  });
+  const lines = run.stdout.trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(lines.map((line) => line.id), [1, 2, 3]);
+  assert.deepEqual(lines[0].result.supportedVersions, [MODERN]);
+  assert.equal(lines[1].result.tools.length, TOOLS.length);
+  assert.equal(lines[2].result.resultType, 'input_required');
+  assert.deepEqual(fs.readdirSync(logs), []);
+});
+
