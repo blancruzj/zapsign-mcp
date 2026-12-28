@@ -1622,7 +1622,7 @@ test('an approval for other arguments, another tool, a forged one or one from an
   const { requestState } = (await modernTool(server, 'add_signer', args)).result;
   const [payload, mac] = requestState.split('.');
   const forged = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-  forged.args = 'x';
+  forged.lapses += 60 * 60 * 1000;
   const other = modernServer().server;
   const otherState = (await modernTool(other, 'add_signer', args)).result.requestState;
   for (const [name, callArgs, state, said] of [
