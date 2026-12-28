@@ -1620,16 +1620,15 @@ test('an approval for other arguments, another tool, a forged one or one from an
   const { server, asked } = modernServer();
   const args = { doc_token: DOC_TOKEN, body: BODY };
   const { requestState } = (await modernTool(server, 'add_signer', args)).result;
-  const [payload, mac] = requestState.split('.');
-  const forged = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-  forged.lapses += 60 * 60 * 1000;
+  const forged = `${requestState.slice(0, -1)}${requestState.endsWith('A') ? 'B' : 'A'}`;
   const other = modernServer().server;
   const otherState = (await modernTool(other, 'add_signer', args)).result.requestState;
   for (const [name, callArgs, state, said] of [
     ['add_signer', { doc_token: DOC_TOKEN, body: { other: true } }, requestState, /another call/],
     ['delete_document', { doc_token: DOC_TOKEN }, requestState, /another call/],
-    ['add_signer', args, `${Buffer.from(JSON.stringify(forged)).toString('base64url')}.${mac}`, /does not come from this server/],
+    ['add_signer', args, forged, /does not come from this server/],
     ['add_signer', args, 'not-a-state', /does not come from this server/],
+    ['add_signer', args, 42, /does not come from this server/],
     ['add_signer', args, otherState, /does not come from this server/],
   ]) {
     const r = await modernTool(server, name, callArgs, { inputResponses: approve, requestState: state }, {}, 2);
