@@ -2342,6 +2342,12 @@ test('a skill reads each field where ZapSign answers it, and not where it only t
   }
 });
 
+test('no skill suggests a reason of its own for a check that failed', () => {
+  const text = fs.readFileSync(path.join(SKILLS, 'follow-up-signatures', 'SKILL.md'), 'utf8');
+  assert.match(text, /Tell the user what it means, as `investigate-signature` has it\. For a reason that is not in its table, give its name as it came/);
+  for (const one of fs.readdirSync(SKILLS)) assert.doesNotMatch(fs.readFileSync(path.join(SKILLS, one, 'SKILL.md'), 'utf8'), /had expired|was blurred/, one);
+});
+
 test('the README says how many tools there are', () => {
   const readme = fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
   assert.ok(readme.includes(`**${EVERY} tools**`) && readme.includes(`each have all ${EVERY}.`), String(EVERY));
