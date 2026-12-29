@@ -192,7 +192,7 @@ const TOOLS = [
       end_date: { type: 'string', description: 'YYYY-MM-DD' },
     }, { csv: true }),
   read('get_background_check', '/api/v1/checks/{check_id}/',
-    'A background check by its id: who was checked, status (not_started, in_progress, delayed, error, completed), type, country, and whether its PDF report is ready. What each database found is not here: get_background_check_details gives it, with the check_id alone. Ids, dates of birth and the report link stay in the log.'),
+    'A background check by its id: who was checked, status (not_started, in_progress, delayed, error, completed), type, country, and whether its PDF report is ready. What each database found is not here: get_background_check_details gives it, with the check_id alone. A check takes minutes: one reading says how it stands, and another right after it says the same. Ids, dates of birth and the report link stay in the log.'),
   read('get_background_check_details', '/api/v1/checks/{check_id}/details/',
     'What each database consulted by a background check returned: database, result, severity, the name found and the labels of what it found. The values found stay in the log.', {
       lang: { type: 'string', enum: ['es', 'en', 'pt-br'] },
@@ -1427,7 +1427,7 @@ function createServer({
     const taskId = typeof id === 'string' && id !== '' ? tasks.taskId(tool.name, id, started) : null;
     if (!taskId || tool.task.ended.includes(body.status)) return null;
     record(tool.name, args, status, body, { ...extra, task: taskId });
-    return { resultType: 'task', ...tasks.told({ taskId, started }, 'working', `ZapSign is working on ${id}; ${tool.task.reader} reads it at any time.`, started) };
+    return { resultType: 'task', ...tasks.told({ taskId, started }, 'working', `ZapSign is working on ${id}, which takes minutes; ${tool.task.reader} reads it at any time.`, started) };
   }
   // The task a client names. Its id is read, never trusted: it can only lead to a read.
   function taskOf(params, who) {
