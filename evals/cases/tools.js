@@ -225,9 +225,9 @@ module.exports = {
   },
   reset_signer_validation_attempts: {
     direct: `The signer ${S[0]} used up their three attempts at the selfie. Let them try again. I know that the new checks are charged.`,
-    close: `Unblock the signer ${S[1]}: the photo of their id failed three times because of the glare, and now they have a good one. The extra cost is fine.`,
+    close: `Unblock the signer ${S[0]}: the photo of their id failed three times because of the glare, and now they have a good one. The extra cost is fine.`,
     not: [`Send the link to sign again to the ones missing in ${D[0]}: they have not opened it.`, 'resend_notifications'],
-    with: { direct: failedTries(S[0], 'selfie', 'face_not_visible'), close: failedTries(S[1], 'document', 'image_with_glare') },
+    with: { direct: failedTries(S[0], 'selfie', 'face_not_visible'), close: failedTries(S[0], 'document', 'image_with_glare') },
   },
 
   // Templates.
