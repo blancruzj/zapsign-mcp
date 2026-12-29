@@ -1163,6 +1163,11 @@ function createServer({
     } catch {
       return { wrong: 'there is no such folder' };
     }
+    try {
+      fs.accessSync(folder, fs.constants.W_OK | fs.constants.X_OK);
+    } catch {
+      return { wrong: 'that folder cannot be written in' };
+    }
     let log = logRoot;
     try {
       log = fs.realpathSync.native(logRoot);

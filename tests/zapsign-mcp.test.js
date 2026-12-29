@@ -3166,6 +3166,45 @@ test('the folder must be there, given whole, and is never the log', async () => 
   assert.deepEqual(seen, []);
 });
 
+// Root can write anywhere, so there it is the system's answer that is made up.
+const cannotWrite = (t, folder) => {
+  fs.chmodSync(folder, 0o500);
+  t.after(() => fs.chmodSync(folder, 0o700));
+  if (process.getuid() !== 0) return;
+  const ask = fs.accessSync;
+  t.mock.method(fs, 'accessSync', (place, mode) => {
+    if (place === folder && (mode & fs.constants.W_OK)) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    return ask(place, mode);
+  });
+};
+test('a folder that cannot be written in is known before the user is asked', async (t) => {
+  const folder = fs.realpathSync(temp('zs-pdf-'));
+  cannotWrite(t, folder);
+  for (const level of ['all', 'none']) {
+    const { server, seen, out } = downloads({ [ANA]: documentOf(ANA, 'NDA') }, { level });
+    const r = await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder });
+    assert.equal(r.result.isError, true);
+    assert.match(said(r), /that folder cannot be written in\. Nothing was downloaded\./);
+    assert.deepEqual([seen, out], [[], []]);
+  }
+});
+
+test('a file that cannot be written is not said to be one that could not be read', async (t) => {
+  const make = fs.promises.open;
+  for (const [fail, why] of [
+    [async () => { throw Object.assign(new Error('no room'), { code: 'EACCES' }); }, /^the file could not be written in the folder \(EACCES\)$/],
+    [async (...args) => { const handle = await make(...args); handle.writeFile = async () => { throw Object.assign(new Error('no room'), { code: 'ENOSPC' }); }; return handle; }, /^the file could not be written in the folder \(ENOSPC\)$/],
+  ]) {
+    const folder = temp('zs-pdf-');
+    const { mock } = t.mock.method(fs.promises, 'open', fail);
+    const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA') }, { level: 'none' });
+    const r = await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder });
+    mock.restore();
+    assert.match(filesOf(r)[0].error, why);
+    assert.deepEqual(fs.readdirSync(folder), []);
+  }
+});
+
 test('a folder that became another after the form gets nothing', async () => {
   const { server, files } = downloads({ [ANA]: documentOf(ANA, 'NDA') });
   const link = path.join(temp('zs-link-'), 'pdfs');
