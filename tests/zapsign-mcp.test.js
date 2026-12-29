@@ -1305,6 +1305,70 @@ for (const [why, answer] of [
   });
 }
 
+// `zapsign-mcp log <environment> <id>`: the person reads a whole entry of their log. What it prints
+// is what the agent is not shown, so it goes to a terminal and nowhere else.
+const { showEntry } = require('../lib/log-entry.js');
+const terminal = (isTTY = true) => { const said = { out: '', err: '' }; return { said, out: { isTTY, write: (text) => { said.out += text; } }, err: { write: (text) => { said.err += text; } } }; };
+
+test('the log command prints a whole entry to a terminal, whatever day it is from', async () => {
+  const root = temp('zs-');
+  const entryOf = async (date, body) => {
+    const text = await answerText(quiet({ logRoot: root, readKey: () => 'k', now: () => new Date(date), fetch: reply(200, body) }));
+    return /entry ([0-9a-f]{8})/.exec(text)[1];
+  };
+  const old = await entryOf('2026-10-01T12:00:00Z', DOC);
+  await entryOf('2026-10-09T12:00:00Z', { token: 'other', note: old });
+  const { said, out, err } = terminal();
+  assert.equal(showEntry({ dir: path.join(root, 'sandbox'), id: old, out, err }), 0);
+  const entry = JSON.parse(said.out);
+  assert.deepEqual([entry.id, entry.tool, entry.response], [old, 'get_document', DOC]);
+  assert.equal(said.err, '');
+});
+
+test('the log command prints nothing into a pipe or a file, and says why', async () => {
+  const root = temp('zs-');
+  const id = /entry ([0-9a-f]{8})/.exec(await answerText(quiet({ logRoot: root, readKey: () => 'k', fetch: reply(200, DOC) })))[1];
+  const { said, out, err } = terminal(false);
+  assert.equal(showEntry({ dir: path.join(root, 'sandbox'), id, out, err }), 1);
+  assert.equal(said.out, '');
+  assert.match(said.err, /only to a terminal/);
+  // The real command, whose output here is a pipe, finds the same entry and keeps it to itself.
+  const state = temp('zs-state-');
+  fs.renameSync(root, path.join(state, 'zapsign-mcp'));
+  const run = spawnSync(process.execPath, [SERVER, 'log', 'sandbox', id], { input: '', encoding: 'utf8', env: { ...withoutKeys, XDG_STATE_HOME: state } });
+  assert.deepEqual([run.status, run.stdout], [1, '']);
+  assert.match(run.stderr, /only to a terminal/);
+});
+
+test('the log command knows only the ids of entries, of the environment asked for', () => {
+  const root = temp('zs-');
+  fs.mkdirSync(path.join(root, 'prod'));
+  fs.writeFileSync(path.join(root, 'prod', '2026-10-09.jsonl'), '{"id":"0a1b2c3d","tool":"get_document"}\nnot json 0a1b2c3e\n');
+  fs.writeFileSync(path.join(root, 'prod', 'webhooks.jsonl'), '{"id":"0a1b2c3f"}\n');
+  for (const [environment, id, code, error] of [['prod', '0a1b2c3d', 0, /^$/], ['sandbox', '0a1b2c3d', 1, /no entry 0a1b2c3d/], ['prod', '0a1b2c3e', 1, /no entry/], ['prod', '0a1b2c3f', 1, /no entry/],
+    ['prod', '../prod', 2, /eight/], ['prod', undefined, 2, /eight/]]) {
+    const { said, out, err } = terminal();
+    assert.equal(showEntry({ dir: path.join(root, environment), id, out, err }), code, `${environment} ${id}`);
+    assert.match(said.err, error);
+    assert.ok(!said.err.includes(root));
+  }
+  for (const args of [['log'], ['log', 'staging', '0a1b2c3d'], ['log', 'prod', '0a1b2c3d', 'more']]) {
+    const run = spawnSync(process.execPath, [SERVER, ...args], { input: '', encoding: 'utf8' });
+    assert.equal(run.status, 2, args.join(' '));
+    assert.match(run.stderr, /usage: zapsign-mcp sandbox\|prod\n\s+zapsign-mcp log sandbox\|prod <id>/);
+  }
+});
+
+test('nothing in an entry can act on the terminal that shows it', () => {
+  const root = temp('zs-');
+  fs.mkdirSync(path.join(root, 'sandbox'));
+  fs.writeFileSync(path.join(root, 'sandbox', '2026-10-09.jsonl'), `${JSON.stringify({ id: '0a1b2c3d', response: { name: 'a\u001b[2Jb\u009b2Jc\u202ed é' } })}\n`);
+  const { said, out, err } = terminal();
+  assert.equal(showEntry({ dir: path.join(root, 'sandbox'), id: '0a1b2c3d', out, err }), 0);
+  assert.doesNotMatch(said.out, /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202a-\u202e]/);
+  assert.equal(JSON.parse(said.out).response.name, 'a\u001b[2Jb\u009b2Jc\u202ed é');
+});
+
 // Glama lists the server from GitHub; glama.json tells it who maintains it, so the listing can
 // be claimed by that GitHub account.
 test('glama.json names as maintainer the owner of the repository', () => {

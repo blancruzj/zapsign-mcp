@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 // zapsign-mcp sandbox|prod — an MCP server (stdio) through which an agent works with ZapSign.
+// zapsign-mcp log sandbox|prod <id> — prints one entry of the log, whole, to a person's terminal.
 //
 // A GET is a read (the tools named get_… and list_…) and runs freely. Every other request
 // changes something at ZapSign, or sends it a file, and runs only after the user approves that
@@ -59,6 +60,7 @@ const readline = require('node:readline');
 // Found next to the real file, also through the link npm puts on the PATH.
 const { filter, filterCsv } = require('../lib/response-filter.js');
 const { bytes, count, cut, fields, fitting, plain, quoted, summary } = require('../lib/form.js');
+const { showEntry } = require('../lib/log-entry.js');
 const { loadSkills, EXTENSION: SKILLS_EXTENSION } = require('../lib/skills.js');
 const { pooled } = require('../lib/pool.js');
 const tasks = require('../lib/tasks.js');
@@ -1176,10 +1178,16 @@ function createServer({
 }
 
 function main(argv) {
-  const environment = argv[2];
-  if (!Object.hasOwn(ENVIRONMENTS, environment || '')) {
-    process.stderr.write('usage: zapsign-mcp sandbox|prod\n');
+  const showing = argv[2] === 'log';
+  const environment = argv[showing ? 3 : 2];
+  if (!Object.hasOwn(ENVIRONMENTS, environment || '') || (showing && argv.length !== 5)) {
+    process.stderr.write('usage: zapsign-mcp sandbox|prod\n       zapsign-mcp log sandbox|prod <id>\n');
     process.exit(2);
+  }
+  if (showing) {
+    const dir = path.join(logRootFor(process.env, os.homedir()), ENVIRONMENTS[environment].logDir);
+    process.exitCode = showEntry({ dir, id: argv[4], out: process.stdout, err: process.stderr });
+    return;
   }
   const { level, unknown } = levelFor(ENVIRONMENTS[environment]);
   if (unknown !== undefined) {
