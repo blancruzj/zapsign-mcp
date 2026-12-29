@@ -460,6 +460,9 @@ npm test
 The tests never reach ZapSign or the Keychain. `tests/zapsign-collection.json` lists every request the
 server must have a tool for: the Postman collection's, and the ones only the documentation has.
 
+The [evals](evals/README.md) check with a real model that each tool, skill and task is used as it should.
+A pull request runs those of what it changes for the model, and a release runs them all.
+
 ### Releasing
 
 1. In a pull request, set the new version in `package.json`, in `server.json` (twice), in
@@ -470,8 +473,9 @@ server must have a tool for: the Postman collection's, and the ones only the doc
 2. Once it is merged, publish a GitHub release whose tag is `v` and that version, such as `v1.3.0`. The
    plugin follows `main`, so its users can update to a version npm does not have yet: release and approve
    soon after the merge.
-3. The [`publish`](.github/workflows/publish.yml) workflow checks the tag against the version, runs the
-   tests and stages the version on npm through npm's trusted publishing (no token).
+3. The [`publish`](.github/workflows/publish.yml) workflow checks the tag against the version, runs every
+   eval and the tests, and stages the version on npm through npm's trusted publishing (no token). If an
+   eval fails nothing is staged; running the job again plays only what had not passed.
 4. Approve the staged version on [npmjs.com](https://www.npmjs.com/package/zapsign-mcp) with 2FA. Only
    then does it go live, and the workflow lists it in the
    [MCP Registry](https://registry.modelcontextprotocol.io). It waits an hour for the approval; after
