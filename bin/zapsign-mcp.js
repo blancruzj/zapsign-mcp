@@ -1383,10 +1383,18 @@ function createServer({
   }
   // Whether the process that wrote a note still runs. This one knows its own downloads, so a note
   // with its number that it does not know is of an earlier one; and a note older than the last start
-  // of the computer (give or take a minute) is of a process whose number another one may have now.
+  // of the computer (give or take a minute) is of a process whose number another one may have now. A
+  // system may not say when it started, as in some sandboxes: then only the number tells.
+  function startedAt() {
+    try {
+      return Date.now() - os.uptime() * 1000;
+    } catch {
+      return 0;
+    }
+  }
   function runs(owner) {
     if (!isObject(owner) || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || owner.pid === process.pid) return false;
-    if (!(owner.at > Date.now() - os.uptime() * 1000 - 60 * 1000)) return false;
+    if (!(owner.at > startedAt() - 60 * 1000)) return false;
     try {
       process.kill(owner.pid, 0);
       return true;

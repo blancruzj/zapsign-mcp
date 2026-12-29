@@ -3447,6 +3447,24 @@ test('a download that another session is at is still going: nothing of it is del
   await taskCall(server, 'tasks/cancel', taskId);
 });
 
+test('a system that does not say when it started does not keep a download from being asked about', async (t) => {
+  const folder = temp('zs-pdf-');
+  const { file } = slow();
+  const { server, build, logRoot } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana') }, { level: 'none', file });
+  const { taskId } = (await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder }, {}, FOLLOWS)).result;
+  const at = path.join(logRoot, 'sandbox', 'tasks', fs.readdirSync(path.join(logRoot, 'sandbox', 'tasks'))[0]);
+  const note = JSON.parse(fs.readFileSync(at, 'utf8'));
+  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => other.kill('SIGKILL'));
+  // As in a sandbox that forbids it.
+  t.mock.method(os, 'uptime', () => { throw Object.assign(new Error('not permitted'), { code: 'ERR_SYSTEM_ERROR' }); });
+  fs.writeFileSync(at, JSON.stringify({ ...note, owner: { ...note.owner, pid: other.pid } }));
+  assert.equal((await taskCall(build(), 'tasks/get', taskId)).result.status, 'working');
+  await new Promise((resolve) => { other.once('exit', resolve); other.kill('SIGKILL'); });
+  assert.equal((await taskCall(build(), 'tasks/get', taskId)).result.status, 'failed');
+  await taskCall(server, 'tasks/cancel', taskId);
+});
+
 test('a download that ended keeps its result after a restart, and a made-up one is no task', async () => {
   const { server, build } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana') }, { level: 'none' });
   const { taskId } = (await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder: temp('zs-pdf-') }, {}, FOLLOWS)).result;
