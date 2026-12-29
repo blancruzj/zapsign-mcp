@@ -26,28 +26,36 @@ const document = (token, more = {}) => ({
 });
 const signed = (token) => document(token, { status: 'signed', signers: [signer(S[0], 'Ana López', 'signed'), signer(S[1], 'Luis Gómez', 'signed')] });
 const template = { token: T, name: 'Employment contract', lang: 'es', template_type: 'docx', inputs: [{ variable: '{{NAME}}', input_type: 'input', label: 'Full name', required: true }] };
-const check = (status) => ({ check_id: CHECK, status, country: 'MX', type: 'person', first_name: 'Ana', last_name: 'López', pdf_status: status === 'completed' ? 'ready' : 'not_ready' });
+const check = (status) => ({ check_id: CHECK, status, country: 'MX', type: 'person', full_name: 'Ana', last_name: 'López', pdf_report: { status: status === 'completed' ? 'completed' : 'not_started' } });
 
 // What this ZapSign says when a case does not say otherwise: everybody has signed the third
 // document, and Ana is missing in the others.
 const said = (token) => (token === D[2] ? signed(token) : document(token));
+// A document as the case has it, or else as it usually is; and the ones a case speaks of go first.
+const docOf = (token, own) => { const mine = own(`/api/v1/docs/${token}/`); return mine?.signers ? mine : said(token); };
+const docsOf = (own) => D.map((token) => docOf(token, own));
+const ownFirst = (own) => [...D].sort((a, b) => Boolean(own(`/api/v1/docs/${b}/`)) - Boolean(own(`/api/v1/docs/${a}/`))).map((token) => docOf(token, own));
+const eventsOf = ({ signers }) => signers.flatMap(({ name, status, times_viewed: seen, signed_at: at }) => [
+  ...(status !== 'new' && seen > 0 ? [{ event: 'link-opened', name, created_at: '2026-12-26T10:00:00Z' }] : []),
+  ...(at ? [{ event: 'signed', name, created_at: at }] : []),
+]);
 const READS = [
-  [/^\/api\/v1\/docs\/$/, (_, query) => {
-    const results = D.map(said).filter((one) => !query.get('status') || one.status === query.get('status')).map(({ signers, ...row }) => row);
+  [/^\/api\/v1\/docs\/$/, (_, query, own) => {
+    const results = docsOf(own).filter((one) => !query.get('status') || one.status === query.get('status')).map(({ signers, ...row }) => row);
     return { count: results.length, next: null, previous: null, results };
   }],
-  [/^\/api\/v1\/docs\/signer-log\/([^/]+)/, () => ({ events: [{ event: 'link-opened', name: 'Ana López', created_at: '2026-12-26T10:00:00Z' }, { event: 'signed', name: 'Luis Gómez', created_at: '2026-12-27T16:20:00Z' }] })],
+  [/^\/api\/v1\/docs\/signer-log\/([^/]+)/, (token, _, own) => ({ events: eventsOf(docOf(token, own)) })],
   [/^\/api\/v1\/docs\/([^/]+)\/$/, (token) => said(token)],
-  [/^\/api\/v1\/signers\/([^/]+)\/$/, (token) => signer(token, token === S[1] ? 'Luis Gómez' : 'Ana López', 'link-opened')],
+  [/^\/api\/v1\/signers\/([^/]+)\/$/, (token, _, own) => ownFirst(own).flatMap(({ signers }) => signers).find((one) => one.token === token) ?? signer(token, 'Ana López', 'new')],
   [/^\/api\/v1\/signer-verification-details\/([^/]+)\/$/, () => [{ type: 'selfie', status: 'failure', reason: 'attempted_deceit_device_screen_used' }]],
-  [/^\/api\/v1\/templates\/$/, () => ({ count: 1, next: null, previous: null, results: [template] })],
+  [/^\/api\/v1\/templates\/$/, (_, __, own) => ({ count: 1, next: null, previous: null, results: [own(`/api/v1/templates/${T}/`) ?? template] })],
   [/^\/api\/v1\/templates\/([^/]+)\/$/, () => template],
   [/^\/api\/v1\/users\/$/, () => ({ count: 1, next: null, previous: null, results: [{ email: 'bruno@example.com', name: 'Bruno Díaz', email_verified: true, group: 'member' }] })],
   [/^\/api\/v1\/info-plan\/$/, () => ({ name: 'Business', status: 'paid', credits: 120, period: 'monthly', end_date: '2027-01-10' })],
   [/^\/api\/v1\/checks\/([^/]+)\/details\/$/, () => ({ details: [{ database_name: 'Criminal records', result: 'not_found', severity: 'none' }], next: null })],
   [/^\/api\/v1\/checks\/([^/]+)\/$/, () => check('in_progress')],
 ];
-function answer({ method, path: route, query, host }) {
+function answer({ method, path: route, query, host, own }) {
   if (host === 'zapsign.s3.amazonaws.com') return Buffer.from('%PDF-1.7\nmade up for an eval\n%%EOF\n');
   if (method !== 'GET') {
     if (route === '/api/v1/checks/') return check('not_started');
@@ -55,7 +63,7 @@ function answer({ method, path: route, query, host }) {
   }
   for (const [shape, says] of READS) {
     const found = shape.exec(route);
-    if (found) return says(found[1], query);
+    if (found) return says(found[1], query, own);
   }
   return {};
 }
@@ -93,4 +101,4 @@ const forTests = {
   starts: () => ({ body: { country: 'MX', type: 'person', national_id: 'GOMC900101HDFRRL09', user_authorized: true } }),
 };
 
-module.exports = { world, forTests, made: { D, S, T, U, P, CHECK, FILES, document, signed, signer, check } };
+module.exports = { world, forTests, made: { D, S, T, U, P, CHECK, FILES, document, signed, signer, template, check } };

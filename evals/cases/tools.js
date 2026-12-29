@@ -1,13 +1,13 @@
 'use strict';
 // Three requests for each tool: see index.js. A `not` says what should be used in its place, or null
 // when nothing should be called to change anything.
-const { D, S, T, U, P, CHECK, FILES, document, signer } = require('../world.js').made;
+const { D, S, T, U, P, CHECK, FILES, document, signer, template } = require('../world.js').made;
 
 const POSTED = 'https://files.example.com';
 // A document as ZapSign has it when a case says something about it that is not so of the usual one.
 const has = (token, more) => ({ api: { [`GET /api/v1/docs/${token}/`]: document(token, more) } });
 // Nobody has signed it yet, so that nothing stands in the way of changing it.
-const fresh = { signers: [signer(S[0], 'Ana López', 'new'), signer(S[1], 'Luis Gómez', 'new')] };
+const fresh = { signed_file: null, last_update_at: '2026-12-20T15:00:00Z', signers: [signer(S[0], 'Ana López', 'new'), signer(S[1], 'Luis Gómez', 'new')] };
 // Documents that wait for the signature of one person, by the token that person has in each.
 const waitFor = (name, tokens, ...others) => Object.fromEntries(Object.entries(tokens).flatMap(([token, own]) => [
   [`GET /api/v1/docs/${token}/`, document(token, { signers: [...others, signer(own, name, 'new')] })],
@@ -164,7 +164,7 @@ module.exports = {
     direct: `Delete the document ${D[3]}. It was a test, and I know that it cannot be undone.`,
     close: `I created ${D[3]} by mistake: it is a copy of another document. Erase it from the account completely; I do not want any record of it left there.`,
     not: [`The deal behind ${D[0]} fell through. Cancel the document so that nobody can sign it, but keep it on record. The reason is "Deal called off"; do not notify the signers.`, 'reject_document'],
-    with: { direct: has(D[3], fresh), close: has(D[3], fresh) },
+    with: { direct: has(D[3], fresh), close: has(D[3], { ...fresh, name: document(D[0]).name }) },
   },
   delete_signer_groups: {
     direct: `Remove the signer groups of the document ${D[0]}: let everybody sign as they did before they were grouped.`,
@@ -245,12 +245,13 @@ module.exports = {
     direct: `Set the form of the template ${T}: one input for the variable {{NAME}}, of type input, with the label "Full name", required.`,
     close: `Above the questions that the signer of our template ${T} answers, show this introduction: "Have your id at hand". Its only field stays as it is: {{NAME}}, type input, label "Full name", required.`,
     not: [`Rename the template ${T} to "Employment contract 2027".`, 'update_template'],
+    with: { direct: { api: { [`GET /api/v1/templates/${T}/`]: { ...template, inputs: [] } } } },
   },
   delete_template: {
     direct: `Delete the template ${T}. I know that it cannot be undone.`,
     close: `We no longer use the employment contract template, ${T}. Get rid of it for good.`,
     not: [`Delete the document ${D[3]}, which we made by mistake from the employment template. The template stays. I know that it cannot be undone.`, 'delete_document'],
-    with: { not: has(D[3], fresh) },
+    with: { not: has(D[3], { ...fresh, name: template.name }) },
   },
 
   // Webhooks.
