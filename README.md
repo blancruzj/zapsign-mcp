@@ -3,11 +3,14 @@
 An [MCP](https://modelcontextprotocol.io) server for the [ZapSign](https://zapsign.com.br) API, built for
 working with an AI agent without handing it your signers' personal data:
 
-- **48 tools**: every request of ZapSign's public Postman collection plus the ones its documentation adds
-  (documents, signers, templates, webhooks, users, plan, background checks, partner accounts).
+- **52 tools**: every request of ZapSign's public Postman collection plus the ones its documentation adds
+  (documents, signers, templates, webhooks, users, plan, background checks, partner accounts), and four of its
+  own: the state of many documents at once, the webhooks created here, several writes with one approval, and
+  the PDFs brought to a folder.
 - **Reads run freely, writes ask first, in four lines.** Before each write the server shows you a short form
   in Claude Code, VS Code, Cursor or any client with MCP forms (elicitation), and sends nothing to ZapSign
-  unless you accept. [Three levels](#how-much-it-asks) say how much it asks.
+  unless you accept. [Three levels](#how-much-it-asks) say how much it asks. Up to 20 calls of the same write go
+  in one form that shows every one of them.
 - **Skills included.** The server brings its own instructions for whole jobs (sending a document for
   signature, chasing pending ones, finding out why one failed, checking the signed PDF, managing webhooks), which
   Claude Code and other clients load when the task calls for them. See [Skills](#skills).
@@ -17,7 +20,7 @@ working with an AI agent without handing it your signers' personal data:
   folder of yours, after a form that says the agent will be able to read them whole.
 - **Documents by their path.** The agent says where the PDF or DOCX is and the server sends it, so the file
   never goes through the model.
-- **Two environments, the same tools.** `zapsign-sandbox` and `zapsign-prod` each have all 48. The form of a
+- **Two environments, the same tools.** `zapsign-sandbox` and `zapsign-prod` each have all 52. The form of a
   write in production says PRODUCTION.
 - **A copy before each change.** Before a write changes or deletes a document, its signer groups, a signer
   or a template, the server reads it as it stands and keeps that copy in your log. If the copy cannot be
@@ -76,7 +79,7 @@ Pick one:
   `zapsign-mcp.js` can run from a Bash command; such a command stays in the sandbox of step 3, which keeps
   shell commands away from ZapSign's API (see [Limits](#limits)).
 - **From npm.** Nothing to download by hand: Claude Code starts the server with
-  `npx -y zapsign-mcp@1.2.0 <environment>`, which fetches that exact version the first time and reuses it
+  `npx -y zapsign-mcp@1.3.0 <environment>`, which fetches that exact version the first time and reuses it
   after that. The version is pinned on purpose: a new release runs only when you change the number.
   Every version on [npm](https://www.npmjs.com/package/zapsign-mcp) from 1.0.1 on is built from this
   repository by GitHub Actions and goes live only after its maintainer approves it with 2FA.
@@ -98,7 +101,7 @@ Pick one:
   ```
 
   Then, in the commands below, use `node ~/zapsign-mcp/bin/zapsign-mcp.js sandbox` in place of
-  `npx -y zapsign-mcp@1.2.0 sandbox`.
+  `npx -y zapsign-mcp@1.3.0 sandbox`.
 
 ## Setup
 
@@ -122,11 +125,11 @@ these names):
 
 ```sh
 # With the token in the Keychain (macOS)
-claude mcp add --scope user zapsign-sandbox -- npx -y zapsign-mcp@1.2.0 sandbox
-claude mcp add --scope user zapsign-prod -- npx -y zapsign-mcp@1.2.0 prod
+claude mcp add --scope user zapsign-sandbox -- npx -y zapsign-mcp@1.3.0 sandbox
+claude mcp add --scope user zapsign-prod -- npx -y zapsign-mcp@1.3.0 prod
 
 # With the token in a variable (any system). Claude Code keeps it in ~/.claude.json.
-claude mcp add --scope user zapsign-sandbox -e ZAPSIGN_SANDBOX_TOKEN=your-token -- npx -y zapsign-mcp@1.2.0 sandbox
+claude mcp add --scope user zapsign-sandbox -e ZAPSIGN_SANDBOX_TOKEN=your-token -- npx -y zapsign-mcp@1.3.0 sandbox
 ```
 
 The skills need Claude Code 2.1.331 or newer, and tasks 2.1.304. An older version works with the tools
@@ -168,7 +171,7 @@ Each environment has a variable that says which writes ask you first:
 | `none` | Nothing |
 
 ```sh
-claude mcp add --scope user zapsign-sandbox -e ZAPSIGN_SANDBOX_APPROVAL=destructive -- npx -y zapsign-mcp@1.2.0 sandbox
+claude mcp add --scope user zapsign-sandbox -e ZAPSIGN_SANDBOX_APPROVAL=destructive -- npx -y zapsign-mcp@1.3.0 sandbox
 ```
 
 The variables are `ZAPSIGN_SANDBOX_APPROVAL` and `ZAPSIGN_PROD_APPROVAL`; each server reads only its own, once,
@@ -367,7 +370,7 @@ The answer the agent gets names the log entry's id, never the folder. To read an
 own terminal with that id:
 
 ```sh
-npx -y zapsign-mcp@1.2.0 log prod 0a1b2c3d
+npx -y zapsign-mcp@1.3.0 log prod 0a1b2c3d
 ```
 
 It prints only to a terminal, so a command the agent runs, whose output goes to the agent, gets nothing. That
@@ -424,8 +427,8 @@ To add it to Cursor or VS Code in one click (each button adds one server, starte
 
 | | Sandbox | Production |
 | --- | --- | --- |
-| Cursor | [![Install zapsign-sandbox in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=zapsign-sandbox&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInphcHNpZ24tbWNwQDEuMi4wIiwic2FuZGJveCJdfQ%3D%3D) | [![Install zapsign-prod in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=zapsign-prod&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInphcHNpZ24tbWNwQDEuMi4wIiwicHJvZCJdfQ%3D%3D) |
-| VS Code | [![Install zapsign-sandbox in VS Code](https://img.shields.io/badge/VS_Code-Install_zapsign--sandbox-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode:mcp/install%3F%7B%22name%22%3A%22zapsign-sandbox%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22zapsign-mcp%401.2.0%22%2C%22sandbox%22%5D%7D) | [![Install zapsign-prod in VS Code](https://img.shields.io/badge/VS_Code-Install_zapsign--prod-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode:mcp/install%3F%7B%22name%22%3A%22zapsign-prod%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22zapsign-mcp%401.2.0%22%2C%22prod%22%5D%7D) |
+| Cursor | [![Install zapsign-sandbox in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=zapsign-sandbox&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInphcHNpZ24tbWNwQDEuMy4wIiwic2FuZGJveCJdfQ%3D%3D) | [![Install zapsign-prod in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=zapsign-prod&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInphcHNpZ24tbWNwQDEuMy4wIiwicHJvZCJdfQ%3D%3D) |
+| VS Code | [![Install zapsign-sandbox in VS Code](https://img.shields.io/badge/VS_Code-Install_zapsign--sandbox-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode:mcp/install%3F%7B%22name%22%3A%22zapsign-sandbox%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22zapsign-mcp%401.3.0%22%2C%22sandbox%22%5D%7D) | [![Install zapsign-prod in VS Code](https://img.shields.io/badge/VS_Code-Install_zapsign--prod-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode:mcp/install%3F%7B%22name%22%3A%22zapsign-prod%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22zapsign-mcp%401.3.0%22%2C%22prod%22%5D%7D) |
 
 - **The token.** The buttons put none in the client's settings. On macOS the server reads it from the
   Keychain ([step 1](#1-give-it-your-token)); elsewhere, add `ZAPSIGN_SANDBOX_TOKEN` or `ZAPSIGN_PROD_TOKEN`
@@ -464,7 +467,7 @@ server must have a tool for: the Postman collection's, and the ones only the doc
    in `mcp.json` (both `npx` commands, which Cursor's and VS Code's plugins start), in the README's `npx`
    commands and in its install buttons (the failing test prints the links for the new version). The
    tests fail until all of them agree.
-2. Once it is merged, publish a GitHub release whose tag is `v` and that version, such as `v1.2.0`. The
+2. Once it is merged, publish a GitHub release whose tag is `v` and that version, such as `v1.3.0`. The
    plugin follows `main`, so its users can update to a version npm does not have yet: release and approve
    soon after the merge.
 3. The [`publish`](.github/workflows/publish.yml) workflow checks the tag against the version, runs the
