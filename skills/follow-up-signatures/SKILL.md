@@ -14,13 +14,13 @@ It gives one page at a time: keep asking for the next `page` while the answer ha
 Not every row is a pending document:
 
 - `deleted: true` is a document someone deleted. Leave it out: its `status` is the one it had.
-- An extra document of an envelope is a row of its own and stays `pending` even when its envelope was signed or cancelled. The list does not say which rows are extras. `get_document` does: an extra has a `parent_doc_token` and no status or signers. Go by the status of the document that token names, and count the envelope once.
+- An extra document of an envelope is a row of its own and stays `pending` even when its envelope was signed or cancelled. The list does not say which rows are extras. `get_documents_status` does: an extra comes with the status of its envelope in `extra_document_of`. Go by that one, and count the envelope once.
 
-The list does not say who is missing. Read each document you need with `get_document`.
+The list does not say who is missing. `get_documents_status` does, for up to 50 documents at a time. Read with `get_document` only the ones you need more about.
 
 ## 2. Say who is missing
 
-For each document give its name, its age in days, its deadline (`date_limit_to_sign`) and the signers who have not signed. A signer's `status` is `new` when they have not opened it, `link-opened` when they have, and `signed` when done; `times_viewed` and `last_view_at` say how often and when.
+For each document give its name, its age in days, its deadline (`date_limit_to_sign`) and the signers who have not signed, by name (`get_document` gives the names). A signer's `status` is `new` when they have not opened it, `link-opened` when they have, and `signed` when done; `times_viewed` and `last_view_at` say how often and when.
 
 Put them in this order: past or near their deadline, then the oldest.
 

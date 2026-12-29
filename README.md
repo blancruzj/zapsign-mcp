@@ -221,6 +221,7 @@ Reads (run freely):
 | `get_partner_plans_csv` | `GET /api/v1/info-plan/partners-csv/` |
 | `get_background_check` | `GET /api/v1/checks/{check_id}/` |
 | `get_background_check_details` | `GET /api/v1/checks/{check_id}/details/` |
+| `get_documents_status` | `GET /api/v1/docs/{doc_token}/` for each of up to 50 documents, 5 at a time: only their states |
 | `list_created_webhooks` | None: it reads the registry of the webhooks created with this server |
 
 Writes (in both environments, and each call asks first unless you [chose otherwise](#how-much-it-asks)):

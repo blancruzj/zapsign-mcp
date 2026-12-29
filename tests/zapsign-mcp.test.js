@@ -204,6 +204,7 @@ for (const [name, args, expected] of READS) {
 // this list must be one, and runs freely only if it is a GET. `reads` marks those that change
 // nothing and run without asking.
 const LOCAL = {
+  get_documents_status: { reads: true },
   list_created_webhooks: { reads: true },
 };
 const LOCAL_READS = Object.keys(LOCAL).filter((name) => LOCAL[name].reads);
@@ -471,6 +472,7 @@ test('no tool description says where the log is', async () => {
   }
 });
 
+const lines = (root) => logged(root).trim().split('\n').map((line) => JSON.parse(line));
 const logged = (root, dir = 'sandbox') => fs.readdirSync(path.join(root, dir)).sort()
   .map((file) => fs.readFileSync(path.join(root, dir, file), 'utf8')).join('');
 
@@ -536,6 +538,91 @@ test('a webhook that ZapSign did not delete is not marked, and one whose mark co
   const r = await tool(await claude({ logRoot: root, readKey: () => 'k', fetch: async () => new Response(null, { status: 204 }) }), 'delete_webhook', { body: { id: 7 } });
   assert.equal(r.result.isError, undefined);
   assert.match(r.result.content[0].text, /Webhook 7 was deleted, but .*registry/);
+});
+
+// Many documents at a glance: get_document answers with everything about each one, which over a
+// couple of hundred documents is far more than their states.
+const many = (n) => Array.from({ length: n }, (_, i) => `doc-token-${String(i).padStart(3, '0')}`);
+const statusServer = (documents, over = {}) => {
+  const asked = [];
+  const root = temp('zs-');
+  let now = 0;
+  let most = 0;
+  const server = quiet({
+    logRoot: root,
+    readKey: () => 'k-123456789',
+    fetch: async (url, init) => {
+      const token = url.split('/').at(-2);
+      asked.push(`${init.method} ${token}`);
+      now += 1;
+      most = Math.max(most, now);
+      await new Promise((resolve) => { setImmediate(resolve); });
+      now -= 1;
+      const found = documents[token];
+      if (found instanceof Error) throw found;
+      return found === undefined ? reply(404, { detail: 'Not found.' })() : reply(200, found)();
+    },
+    ...over,
+  });
+  return { server, asked, root, most: () => most };
+};
+const rowsIn = (r) => JSON.parse(r.result.content[0].text.split('\n\n')[0]);
+
+test('get_documents_status gives the state of each document and each signer, and the log keeps the whole answers', async () => {
+  const document = {
+    ...DOC, token: 'doc-token-000', deleted: false, last_update_at: '2026-10-02T09:00:00Z', date_limit_to_sign: null, name: 'Contrato 123.456.789-09',
+  };
+  const { server, asked, root } = statusServer({ 'doc-token-000': document });
+  const r = await tool(server, 'get_documents_status', { doc_tokens: ['doc-token-000'] });
+  assert.equal(r.result.isError, undefined);
+  const [entry] = lines(root);
+  assert.deepEqual(rowsIn(r), [{
+    token: 'doc-token-000', open_id: 77, name: 'Contrato [cpf]', status: 'signed', deleted: false, created_at: '2026-10-01T10:00:00Z', last_update_at: '2026-10-02T09:00:00Z',
+    signers: [{ token: 's-1', status: 'signed', signed_at: '2026-10-02T09:00:00Z' }], log_entry: entry.id,
+  }]);
+  assert.deepEqual(asked, ['GET doc-token-000']);
+  assert.deepEqual([entry.tool, entry.arguments, entry.status, entry.response], ['get_documents_status', { doc_token: 'doc-token-000' }, 200, document]);
+});
+
+test('an extra document is said to be one, with the state of its envelope, which is read once', async () => {
+  const extra = (token) => ({ token, name: 'Annex', original_file: 'https://zapsign.s3.amazonaws.com/a.pdf', parent_doc_token: 'envelope-1' });
+  const { server, asked } = statusServer({
+    'extra-doc-1': extra('extra-doc-1'), 'extra-doc-2': extra('extra-doc-2'), 'envelope-1': { token: 'envelope-1', open_id: 8, name: 'Lease', status: 'recusado', deleted: false, signers: [] },
+    'extra-doc-3': { ...extra('extra-doc-3'), parent_doc_token: 'envelope-9' },
+  });
+  const rows = rowsIn(await tool(server, 'get_documents_status', { doc_tokens: ['extra-doc-1', 'extra-doc-2', 'envelope-1', 'extra-doc-3'] }));
+  assert.deepEqual(rows.map(({ log_entry: id, ...row }) => row), [
+    { token: 'extra-doc-1', name: 'Annex', extra_document_of: { token: 'envelope-1', open_id: 8, name: 'Lease', status: 'recusado', deleted: false } },
+    { token: 'extra-doc-2', name: 'Annex', extra_document_of: { token: 'envelope-1', open_id: 8, name: 'Lease', status: 'recusado', deleted: false } },
+    { token: 'envelope-1', open_id: 8, name: 'Lease', status: 'recusado', deleted: false, signers: [] },
+    { token: 'extra-doc-3', name: 'Annex', extra_document_of: { token: 'envelope-9', error: 'ZapSign answered 404' } },
+  ]);
+  assert.equal(asked.filter((line) => line === 'GET envelope-1').length, 1);
+});
+
+test('a document that fails does not take the others with it, and only when all fail is it an error', async () => {
+  const { server } = statusServer({ 'doc-token-000': { token: 'doc-token-000', status: 'pending' }, 'doc-token-002': new TypeError('fetch failed'), 'doc-token-003': [] });
+  const r = await tool(server, 'get_documents_status', { doc_tokens: many(4) });
+  assert.equal(r.result.isError, undefined);
+  assert.deepEqual(rowsIn(r).map(({ log_entry: id, ...row }) => row), [
+    { token: 'doc-token-000', status: 'pending', signers: [] }, { token: 'doc-token-001', error: 'ZapSign answered 404' },
+    { token: 'doc-token-002', error: 'ZapSign did not answer (fetch failed)' }, { token: 'doc-token-003', error: 'ZapSign answered 200 with something that is not a document' },
+  ]);
+  assert.equal((await tool(statusServer({}).server, 'get_documents_status', { doc_tokens: many(2) })).result.isError, true);
+});
+
+test('get_documents_status takes 1 to 50 tokens, asks for each once and few at a time, and says how it goes', async () => {
+  for (const doc_tokens of [undefined, 'doc-token-000', [], many(51), ['doc-token-000', '../../users'], [7]]) {
+    assert.equal((await tool(quiet(), 'get_documents_status', { doc_tokens })).result.isError, true, JSON.stringify(doc_tokens));
+  }
+  assert.match((await tool(quiet({ readKey: () => '' }), 'get_documents_status', { doc_tokens: many(1) })).result.content[0].text, /There is no key for sandbox/);
+  const out = [];
+  const { server, asked, most } = statusServer(Object.fromEntries(many(50).map((token) => [token, { token, status: 'signed' }])), { toClient: (message) => out.push(message) });
+  const r = await call(server, 'tools/call', { name: 'get_documents_status', arguments: { doc_tokens: [...many(49), 'doc-token-000'] }, _meta: { progressToken: 'p' } });
+  assert.deepEqual(rowsIn(r).map((row) => row.token), many(49));
+  assert.equal(asked.length, 49);
+  assert.ok(most() > 1 && most() <= 5, `${most()} at once`);
+  assert.deepEqual(out.at(-1).params, { progressToken: 'p', progress: 49, message: '49 of 49 documents read' });
 });
 
 test('production keeps its own log folder', async () => {
@@ -1101,7 +1188,6 @@ test('a read that got no answer is simply an error: nothing is kept and nothing 
 
 // The copy kept before a change: what the write would change, read as it stands, in the log.
 const TEMPLATE = { token: DOC_TOKEN, name: 'NDA', lang: 'es', folder_path: '/contracts/' };
-const lines = (root) => logged(root).trim().split('\n').map((line) => JSON.parse(line));
 
 test('a backup is a read whose path the write can fill', () => {
   for (const row of TOOLS.filter((candidate) => candidate.backup)) {
@@ -2107,9 +2193,9 @@ test('each skill is listed with its front matter and every file of its folder, b
 test('a skill names only tools this server has, and links only to files it brings', () => {
   const { loadSkills } = require('../lib/skills.js');
   const { files } = loadSkills(SKILLS);
-  const names = new Set(TOOLS.map((row) => row.name));
+  const names = new Set([...TOOLS.map((row) => row.name), ...Object.keys(LOCAL)]);
   for (const [uri, { text }] of files) {
-    for (const [, name] of text.matchAll(/`((?:get|list|create|add|update|delete|reject|resend|reset|place|sign|validate|reorder|reprocess)_[a-z_]+)`/g)) assert.ok(names.has(name), `${uri} names ${name}`);
+    for (const [, name] of text.matchAll(/`((?:get|list|create|add|update|delete|reject|resend|reset|place|sign|validate|reorder|reprocess|repeat|download)_[a-z_]+)`/g)) assert.ok(names.has(name), `${uri} names ${name}`);
     for (const [, link] of text.matchAll(/\]\(([^)]+)\)/g)) assert.ok(files.has(new URL(link, uri).href), `${uri} links to ${link}`);
     assert.doesNotMatch(text, /!`|^!|@[a-z]+\/[a-z]/m, `${uri} holds nothing a client would run`);
   }

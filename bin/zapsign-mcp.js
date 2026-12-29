@@ -60,6 +60,7 @@ const readline = require('node:readline');
 const { filter, filterCsv } = require('../lib/response-filter.js');
 const { bytes, count, cut, fields, fitting, plain, quoted, summary } = require('../lib/form.js');
 const { loadSkills, EXTENSION: SKILLS_EXTENSION } = require('../lib/skills.js');
+const { pooled } = require('../lib/pool.js');
 const tasks = require('../lib/tasks.js');
 const PACKAGE_VERSION = require('../package.json').version;
 
@@ -86,6 +87,9 @@ const TIMEOUT_MS = 30000;
 // How long the form of a write waits for the name of what the write acts on.
 const LOOK_UP_MS = 10000;
 const LOG_DAYS = 30;
+// How many documents one status call takes, and how many requests it has under way at once.
+const MOST_STATUSES = 50;
+const AT_ONCE = 5;
 const SKILLS_ROOT = path.join(__dirname, '..', 'skills');
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 // What ZapSign takes as a document, a PDF or a DOCX.
@@ -264,6 +268,10 @@ const TOOLS = [
 // the writes do, but only in a form of this server, since nothing else would say what it does.
 const local = (name, properties, required, description, options = {}) => ({ name, local: true, properties, required, description, ...options });
 const LOCAL_TOOLS = [
+  local('get_documents_status', {
+    doc_tokens: { type: 'array', items: token('document'), minItems: 1, maxItems: MOST_STATUSES, description: `Tokens of the documents, up to ${MOST_STATUSES}` },
+  }, ['doc_tokens'],
+  'The state of up to 50 documents in one short answer: for each its token, name, status, whether it was deleted, its dates, and the token, status and signed_at of each signer. Use it instead of get_document to review many documents. An extra document of an envelope has no status of its own: it comes with that of its envelope (extra_document_of). One that cannot be read says why, and the others still come.', { reads: true }),
   local('list_created_webhooks', {}, [],
     'The webhooks created with this server on this computer: id, type, URL without its query, when each was created and, if it was deleted here, when. ZapSign has no request that lists webhooks: one created in its panel or by other means is not here, and one deleted there still is.', { reads: true }),
 ];
@@ -905,8 +913,67 @@ function createServer({
     }
   }
 
+  // The state of many documents, each read once and kept whole in the log, told in a line each.
+  const DOCUMENT_STATE = ['token', 'open_id', 'name', 'status', 'deleted', 'created_at', 'last_update_at', 'date_limit_to_sign', 'deleted_at'];
+  const only = (from, names) => Object.fromEntries(names.filter((name) => from[name] !== undefined && from[name] !== null).map((name) => [name, from[name]]));
+  async function documentsStatus(tool, args, { params }) {
+    const key = keyNow();
+    if (!key) return noKey();
+    const reader = toolNamed('get_document');
+    const reading = new Map();
+    // One document as ZapSign gives it (`document`), or why it could not be read (`error`).
+    const readOnce = (docToken) => {
+      if (!reading.has(docToken)) {
+        reading.set(docToken, (async () => {
+          let status = null;
+          let text;
+          try {
+            const response = await send('GET', `${settings.host}${routeOf(reader, { doc_token: docToken })}`, key);
+            status = response.status;
+            text = without(key)(await response.text());
+          } catch (error) {
+            return { error: `ZapSign did not answer (${without(key)(error.message)})` };
+          }
+          let document;
+          try {
+            document = JSON.parse(text);
+          } catch { /* kept as the text it is */ }
+          const { id } = record(tool.name, { doc_token: docToken }, status, document ?? text);
+          if (status !== 200) return { error: `ZapSign answered ${status}`, id };
+          return isObject(document) ? { document, id } : { error: 'ZapSign answered 200 with something that is not a document', id };
+        })());
+      }
+      return reading.get(docToken);
+    };
+    const say = progressOf(params);
+    const tokens = [...new Set(args.doc_tokens)];
+    let done = 0;
+    const rows = await pooled(tokens, AT_ONCE, async (docToken) => {
+      const { document, error, id } = await readOnce(docToken);
+      let row = { token: docToken, error };
+      if (document && typeof document.parent_doc_token === 'string' && document.parent_doc_token !== '') {
+        // An extra document says neither its status nor its signers: those are its envelope's.
+        const parent = document.parent_doc_token;
+        const envelope = new RegExp(TOKEN).test(parent) ? await readOnce(parent) : { error: 'its token is not one' };
+        row = {
+          token: docToken, ...only(document, ['name']),
+          extra_document_of: envelope.document ? { token: parent, ...only(envelope.document, DOCUMENT_STATE) } : { token: parent, error: envelope.error },
+        };
+      } else if (document) {
+        const signers = Array.isArray(document.signers) ? document.signers.filter(isObject) : [];
+        row = { token: docToken, ...only(document, DOCUMENT_STATE), signers: signers.map((signer) => only(signer, ['token', 'status', 'signed_at'])) };
+      }
+      done += 1;
+      if (say) say(`${done} of ${tokens.length} documents read`);
+      return { failed: !document, text: JSON.stringify({ ...filter(row), ...(id ? { log_entry: id } : {}) }) };
+    });
+    const text = `[\n${rows.map((row) => row.text).join(',\n')}\n]\n\nThe full answers are kept in the user's log, each in the entry its log_entry names.`;
+    return rows.every((row) => row.failed) ? failure(text) : { content: [{ type: 'text', text }] };
+  }
+
   // What the tools that are not one request do, by their name.
   const localCalls = {
+    get_documents_status: documentsStatus,
     list_created_webhooks: listCreatedWebhooks,
   };
 
