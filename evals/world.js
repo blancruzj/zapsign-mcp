@@ -21,7 +21,7 @@ const signer = (token, name, status, more = {}) => ({
 });
 const document = (token, more = {}) => ({
   token, open_id: D.indexOf(token) + 11, name: `Services agreement ${D.indexOf(token) + 1}`, status: 'pending', deleted: false, created_at: '2026-12-20T15:00:00Z', last_update_at: '2026-12-27T16:20:00Z',
-  date_limit_to_sign: '2027-01-15T23:59:00Z', signed_file: `https://zapsign.s3.amazonaws.com/${token}-signed.pdf`, original_file: `https://zapsign.s3.amazonaws.com/${token}-original.pdf`, extra_docs: [], signature_order_active: false,
+  signed_file: `https://zapsign.s3.amazonaws.com/${token}-signed.pdf`, original_file: `https://zapsign.s3.amazonaws.com/${token}-original.pdf`, extra_docs: [], signature_order_active: false,
   signers: [signer(S[0], 'Ana López', 'new'), signer(S[1], 'Luis Gómez', 'signed')], ...more,
 });
 const signed = (token) => document(token, { status: 'signed', signers: [signer(S[0], 'Ana López', 'signed'), signer(S[1], 'Luis Gómez', 'signed')] });
@@ -35,16 +35,20 @@ const said = (token) => (token === D[2] ? signed(token) : document(token));
 const docOf = (token, own) => { const mine = own(`/api/v1/docs/${token}/`); return mine?.signers ? mine : said(token); };
 const docsOf = (own) => D.map((token) => docOf(token, own));
 const ownFirst = (own) => [...D].sort((a, b) => Boolean(own(`/api/v1/docs/${b}/`)) - Boolean(own(`/api/v1/docs/${a}/`))).map((token) => docOf(token, own));
-const eventsOf = ({ signers }) => signers.flatMap(({ name, status, times_viewed: seen, signed_at: at }) => [
-  ...(status !== 'new' && seen > 0 ? [{ event: 'link-opened', name, created_at: '2026-12-26T10:00:00Z' }] : []),
-  ...(at ? [{ event: 'signed', name, created_at: at }] : []),
-]);
+// The audit trail, the only place where the deadline shows.
+const eventsOf = ({ name: called, created_at: made, signers }) => [
+  { time: made, user: 'bruno@example.com', event: 'Document created', description: `Bruno Díaz created the document ${called}. Deadline to sign: 2027-01-15.` },
+  ...signers.flatMap(({ name, email, status, times_viewed: seen, signed_at: at }) => [
+    ...(status !== 'new' && seen > 0 ? [{ time: '2026-12-26T10:00:00Z', user: email, event: 'Document viewed', description: `${name} opened the document.` }] : []),
+    ...(at ? [{ time: at, user: email, event: 'Document signed', description: `${name} signed on the screen, with a code sent to ${email}.` }] : []),
+  ]),
+];
 const READS = [
   [/^\/api\/v1\/docs\/$/, (_, query, own) => {
     const results = docsOf(own).filter((one) => !query.get('status') || one.status === query.get('status')).map(({ signers, ...row }) => row);
     return { count: results.length, next: null, previous: null, results };
   }],
-  [/^\/api\/v1\/docs\/signer-log\/([^/]+)/, (token, _, own) => ({ events: eventsOf(docOf(token, own)) })],
+  [/^\/api\/v1\/docs\/signer-log\/([^/]+)/, (token, _, own) => eventsOf(docOf(token, own))],
   [/^\/api\/v1\/docs\/([^/]+)\/$/, (token) => said(token)],
   [/^\/api\/v1\/signers\/([^/]+)\/$/, (token, _, own) => ownFirst(own).flatMap(({ signers }) => signers).find((one) => one.token === token) ?? signer(token, 'Ana López', 'new')],
   [/^\/api\/v1\/signer-verification-details\/([^/]+)\/$/, () => [{ type: 'selfie', status: 'failure', reason: 'attempted_deceit_device_screen_used' }]],

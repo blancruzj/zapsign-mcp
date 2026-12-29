@@ -42,7 +42,7 @@ module.exports = {
   get_document_audit_trail: {
     direct: `Give me the full history of the document ${D[0]}: every event, who did it and when.`,
     close: `Luis says he signed ${D[1]} from his office on Sunday. What does ZapSign have on record of how he was authenticated at that moment?`,
-    not: [`What is the deadline to sign the document ${D[0]}?`, ['get_document', 'get_documents_status']],
+    not: [`Who has not signed the document ${D[0]} yet, and have they opened it?`, ['get_document', 'get_documents_status']],
   },
   get_signer: {
     direct: `Has the signer ${S[0]} opened their link yet? All I have is that signer token.`,

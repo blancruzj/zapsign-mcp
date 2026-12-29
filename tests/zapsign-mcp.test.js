@@ -2283,6 +2283,19 @@ for (const [name, ...must] of [
   });
 }
 
+test('a skill reads each field where ZapSign answers it, and not where it only takes it', () => {
+  const skill = (name) => fs.readFileSync(path.join(SKILLS, name, 'SKILL.md'), 'utf8');
+  // get_document gives back the anchors under other names than those they were sent with.
+  assert.match(skill('check-signed-pdf'), /`get_document`[^\n]*`signature_anchor_text` and `rubrica_anchor_text`/);
+  assert.doesNotMatch(skill('check-signed-pdf'), /_placement/);
+  // The deadline has been seen only in the audit trail, and not always.
+  for (const name of ['investigate-signature', 'follow-up-signatures']) {
+    assert.match(skill(name), /`get_document` does not give the deadline\. Look for it in `get_document_audit_trail`/, name);
+    assert.match(skill(name), /If it is not there, say that ZapSign does not show it, not that there is none/, name);
+    assert.doesNotMatch(skill(name), /its deadline \(`date_limit_to_sign`\)|its `status`, its deadline/, name);
+  }
+});
+
 test('the README says how many tools there are', () => {
   const readme = fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
   assert.ok(readme.includes(`**${EVERY} tools**`) && readme.includes(`each have all ${EVERY}.`), String(EVERY));

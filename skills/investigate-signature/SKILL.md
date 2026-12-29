@@ -9,9 +9,11 @@ You end with what happened, what proves it and what can be done. Every step here
 
 ## 1. Read in this order
 
-1. `get_document`: its `status`, its deadline, whether it was deleted, and each signer with their `status`, `times_viewed`, `first_opened_at` and `signed_at`. An extra document of an envelope has only a name and a `parent_doc_token`: read that one instead.
+1. `get_document`: its `status`, whether it was deleted, and each signer with their `status`, `times_viewed`, `first_opened_at` and `signed_at`. An extra document of an envelope has only a name and a `parent_doc_token`: read that one instead.
 2. `get_signer_validations`, with the token of each signer who has not signed and must prove who they are: every check they went through, its `status` and, when it failed, its `reason`.
 3. `get_document_audit_trail`: what each person did and when. Use it to put the facts in order and to settle what the first two leave open.
+
+`get_document` does not give the deadline. Look for it in `get_document_audit_trail`, where it shows now and then. If it is not there, say that ZapSign does not show it, not that there is none.
 
 Stop when the cause is clear. The three together cost little, so read them all when it is not.
 
@@ -22,7 +24,7 @@ Stop when the cause is clear. The three together cost little, so read them all w
 | `signature_order_active` and an earlier group unfinished | The later signers cannot sign yet. Look at who is first |
 | Status `new`, never opened | The person has not opened the link. The message may not have reached them |
 | Status `link-opened` | They opened it and did not finish. The checks or the audit trail say where they stopped |
-| The deadline passed | It can no longer be signed as it is |
+| The audit trail shows a deadline, and it has passed | It can no longer be signed as it is |
 | Status `recusado` | It was refused or cancelled. The audit trail says who and when |
 
 ## 3. What a failed check says

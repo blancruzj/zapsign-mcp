@@ -9,7 +9,7 @@ ZapSign says who signed. This is about whether the file shows it.
 
 ## 1. Bring the file
 
-1. `get_document`: how many signers there are, how many have `signed`, and the anchor of each in `signature_placement` and `rubrica_placement` when they were used.
+1. `get_document`: how many signers there are, how many have `signed`, and the anchor of each in `signature_anchor_text` and `rubrica_anchor_text` when they were used.
 2. `download_documents` with the token and a folder the user agreed to. The user approves it knowing that you will read the PDF whole. Keep the `sha256` and the `signed` count of each file.
 
 If signers are missing, the file is not final. Say so and stop there, unless the user wants to see how it goes.

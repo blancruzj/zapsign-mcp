@@ -20,9 +20,11 @@ The list does not say who is missing. `get_documents_status` does, for up to 50 
 
 ## 2. Say who is missing
 
-For each document give its name, its age in days, its deadline (`date_limit_to_sign`) and the signers who have not signed, by name (`get_document` gives the names). A signer's `status` is `new` when they have not opened it, `link-opened` when they have, and `signed` when done; `times_viewed` and `last_view_at` say how often and when.
+For each document give its name, its age in days, its deadline when you can find it, and the signers who have not signed, by name (`get_document` gives the names). A signer's `status` is `new` when they have not opened it, `link-opened` when they have, and `signed` when done; `times_viewed` and `last_view_at` say how often and when.
 
-Put them in this order: past or near their deadline, then the oldest.
+`get_document` does not give the deadline. Look for it in `get_document_audit_trail`, where it shows now and then, for the documents the user cares most about. If it is not there, say that ZapSign does not show it, not that there is none.
+
+Put them in this order: past or near a deadline you know, then the oldest.
 
 What that tells you:
 
