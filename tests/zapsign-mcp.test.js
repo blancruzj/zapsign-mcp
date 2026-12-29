@@ -3133,8 +3133,11 @@ for (const [why, link, named] of [
 test('a redirect is followed within the host of the files and nowhere else', async () => {
   const to = (location) => new Response(null, { status: 302, headers: { location } });
   const at = async (location) => {
-    const { server, files } = downloads({ [ANA]: documentOf(ANA, 'NDA') }, { level: 'none', file: (url) => (url.includes('/moved') ? null : to(location)) });
-    return { row: filesOf(await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder: temp('zs-pdf-') }))[0], files: files() };
+    const { server, files, sent } = downloads({ [ANA]: documentOf(ANA, 'NDA') }, { level: 'none', file: (url) => (url.includes('/moved') ? null : to(location)) });
+    const [row] = filesOf(await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder: temp('zs-pdf-') }));
+    // Left to fetch, a redirect would be followed anywhere before this server could look at it.
+    for (const { url, init } of sent) assert.equal(init.redirect, 'manual', url);
+    return { row, files: files() };
   };
   const away = await at('https://files.example.com/a.pdf');
   assert.match(away.row.error, /files\.example\.com/);
