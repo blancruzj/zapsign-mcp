@@ -7,12 +7,12 @@
     "url": "https://github.com/blancruzj/zapsign-mcp",
     "source": "github"
   },
-  "version": "1.1.0",
+  "version": "1.2.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "zapsign-mcp",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "transport": {
         "type": "stdio"
       },
@@ -38,6 +38,20 @@
           "description": "API token for production. On macOS it can live in the Keychain instead (see the README).",
           "isRequired": false,
           "isSecret": true
+        },
+        {
+          "name": "ZAPSIGN_SANDBOX_APPROVAL",
+          "description": "Which writes in sandbox ask the user first: all, destructive (only those that delete, cancel, block or sign) or none.",
+          "isRequired": false,
+          "default": "all",
+          "choices": ["all", "destructive", "none"]
+        },
+        {
+          "name": "ZAPSIGN_PROD_APPROVAL",
+          "description": "Which writes in production ask the user first: all, destructive (only those that delete, cancel, block or sign) or none.",
+          "isRequired": false,
+          "default": "all",
+          "choices": ["all", "destructive", "none"]
         }
       ]
     }

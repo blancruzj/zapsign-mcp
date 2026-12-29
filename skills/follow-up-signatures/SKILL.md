@@ -1,0 +1,49 @@
+---
+name: follow-up-signatures
+description: Find ZapSign documents that are still waiting for a signature, see who is missing and why, and move them forward. Use it for reminders, deadlines, wrong contacts and signers whose identity check failed.
+---
+
+# Follow up on pending signatures
+
+## 1. Find what is pending
+
+`list_documents` with `status: "pending"`, newest first. It gives one page at a time: keep asking for the next `page` while the answer has a `next`. Narrow it with `created_from`, `created_to`, `folder_path`, `created_by` or `external_id` when the user said which documents.
+
+The list does not say who is missing. Read each document you need with `get_document`.
+
+## 2. Say who is missing
+
+For each document give its name, its age in days, its deadline (`date_limit_to_sign`) and the signers who have not signed. A signer's `status` is `new` when they have not opened it, `link-opened` when they have, and `signed` when done; `times_viewed` and `last_view_at` say how often and when.
+
+Put them in this order: past or near their deadline, then the oldest.
+
+What that tells you:
+
+- Never opened: the message may not have arrived. Check the email or phone with the user before reminding.
+- Opened and not signed: something stopped them. `get_document_audit_trail` shows what they did, event by event.
+- Failed an identity check: see step 4.
+
+With `signature_order_active`, only the first group that has not finished can sign. The others are not late.
+
+## 3. Move it forward
+
+Propose the actions as one list and let the user choose. Then:
+
+| The problem | The tool |
+| --- | --- |
+| They forgot | `resend_notifications`: reminds everyone who has not signed. |
+| Wrong email or phone | `update_signer` with the right one, then remind |
+| The deadline is close | `update_document` with a new `date_limit_to_sign` (YYYY-MM-DD) |
+| The deadline passed | The same. If ZapSign refuses, the document has to be created again |
+| The wrong person | `add_signer` for the right one, then `delete_signer` |
+| It is no longer needed | `reject_document`: cancels it and keeps the record |
+
+ZapSign makes you wait between reminders. A 429 says how long is left: tell the user and do not try again in a loop. An answer with `failed_signers` names who could not be reminded and why.
+
+Do not remind people in production just because a document is old. The user decides.
+
+## 4. When an identity check failed
+
+1. `get_signer_validations` with the signer's token: which check failed and its reason.
+2. Tell the user in plain words, for example that the identity document had expired or the photo was blurred.
+3. After three failures the signer is blocked. `reset_signer_validation_attempts` gives them three more. The new checks are charged, so say so first. A 400 answer means they still have attempts left.
