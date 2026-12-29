@@ -489,9 +489,9 @@ function targetOf(args) {
 // The summary a write is approved by (../lib/form.js says why it is four lines): what is sent and
 // where; what it acts on; the document or the people it brings; and every other field.
 const PERSON = ['name', 'email', 'phone_country', 'phone_number'];
-function person({ name, email, phone_country: country, phone_number: phone }) {
+function person({ name, email, phone_country: country, phone_number: phone }, most = 40) {
   const mail = typeof email === 'string' && new RegExp(EMAIL_ADDRESS).test(email) ? `<${email}>` : quoted(email ?? '');
-  return [name ? quoted(name, 40) : '(no name)', email ? mail : '', phone ? `+${cut(plain(country ?? ''), 4)} ${cut(plain(phone), 20)}` : ''].filter(Boolean).join(' ');
+  return [name ? quoted(name, most) : '(no name)', email ? mail : '', phone ? `+${cut(plain(country ?? ''), 4)} ${cut(plain(phone), 20)}` : ''].filter(Boolean).join(' ');
 }
 function sourceIn(body) {
   const name = SOURCES.find((candidate) => typeof body[candidate] === 'string');
@@ -540,7 +540,7 @@ function summaryOf(tool, args, file, target, found, settings, environment) {
   if (!brings) {
     const people = peopleIn(tool, body);
     for (const name of people.flatMap(Object.keys)) if (!PERSON.includes(name)) options.add(cut(plain(name), 40));
-    if (people.length > 0) [brings] = fitting(tool.name === 'add_signer' ? 'New signer' : 'Signers', people.map(person));
+    if (people.length > 0) [brings] = fitting(tool.name === 'add_signer' ? 'New signer' : 'Signers', people.map((one) => person(one)));
     else if (found && found.signers) brings = found.signers;
   }
   const others = options.size > 0 ? [`per signer ${[...options].join('/')}`] : [];
@@ -558,8 +558,12 @@ const ends = (place, first, last) => {
   return JSON.stringify(letters.length > first + last + 1 ? `${letters.slice(0, first).join('')}…${letters.slice(-last).join('')}` : letters.join(''));
 };
 
-// Signers who bring nothing but who they are, and the variables of a template, each once.
-const onlyPeople = (value) => Array.isArray(value) && value.length > 0 && value.every((one) => isObject(one) && Object.keys(one).every((name) => PERSON.includes(name)));
+// Signers who bring nothing but who they are, all of which `person` says, and the variables of a
+// template, each once.
+const saidWhole = ({ email, phone_country: country, phone_number: phone }) => (email === undefined || new RegExp(EMAIL_ADDRESS).test(email))
+  && ((country === undefined && phone === undefined) || (/^\d{1,4}$/.test(country) && /^\d[\d ().-]{0,19}$/.test(phone)));
+const onlyPeople = (value) => Array.isArray(value) && value.length > 0
+  && value.every((one) => isObject(one) && Object.entries(one).every(([name, said]) => PERSON.includes(name) && typeof said === 'string' && said !== '') && saidWhole(one));
 const onlyVariables = (value) => Array.isArray(value) && value.length > 0
   && value.every((one) => isObject(one) && Object.keys(one).sort().join() === 'de,para' && typeof one.de === 'string');
 
@@ -574,7 +578,7 @@ function callIn(args, file, target, found) {
     const at = ['body', name];
     // The signers read as people do, not as JSON, and the variables one by one, so that what is the
     // same in all is told once.
-    if (name === 'signers' && onlyPeople(value)) parts.push({ name, at, text: value.map(person).join(' + '), same: canonical(value) });
+    if (name === 'signers' && onlyPeople(value)) parts.push({ name, at, text: value.map((one) => person(one, Infinity)).join(' + '), same: canonical(value) });
     else if (name === 'data' && onlyVariables(value)) parts.push(...value.flatMap(({ de, para }, i) => partsOf({ [`data ${de}`]: para }, '', [...at, value.slice(0, i).filter((one) => one.de === de).length])));
     else parts.push(...partsOf({ [name]: value }, Object.hasOwn(others, name) ? 'body.' : '', ['body']));
   }

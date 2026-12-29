@@ -2704,6 +2704,25 @@ test('the agent is asked to show the list whole in the chat before it calls repe
   assert.match(description, /first show the user in the chat[^.]*full name and id/);
 });
 
+test('the signers of each call show whole, and so does the name of a variable', async () => {
+  const lease = (signers) => again('create_document', ['Lease 1', 'Lease 2'].map((name) => ({ body: { name, url_pdf: 'https://example.com/a.pdf', signers } })));
+  const said_ = async (args) => inFour(await formOfRepeat(args)).replace(/\n/g, ' ');
+  const name = 'María Fernanda de los Ángeles Hernández y Rodríguez';
+  assert.ok((await said_(lease([{ name, phone_country: '52', phone_number: '999 000 0000' }]))).includes(`signers "${name}" +52 999 000 0000`));
+  // One that does not read as a person does shows as it is sent, with nothing left out.
+  for (const signer of [
+    { name: 'Ana', phone_country: '52' }, { name: 'Ana', phone_number: '9990000000' }, { name: 'Ana', phone_country: '52', phone_number: '9990000000 ext 12' },
+    { name: 'Ana', phone_country: '52999', phone_number: '0000000' }, { name: 'Ana', email: '' }, { name: { first: 'Ana' } }, { email: 'not an address' },
+  ]) {
+    const message = await said_(lease([signer]));
+    assert.ok(message.includes(`signers [${JSON.stringify(signer)}]`), message);
+  }
+  assert.ok((await said_(lease([{ email: 'ana@example.com' }]))).includes('signers (no name) <ana@example.com>'));
+  const variable = '{{FULL NAME OF THE LEGAL REPRESENTATIVE}}';
+  const filled = await said_(again('create_document_from_template', ['Ana', 'Luis'].map((signer_name) => ({ body: { template_id: many(1)[0], signer_name, data: [{ de: variable, para: 'Eva' }] } }))));
+  assert.ok(filled.includes(`data ${variable} "Eva"`), filled);
+});
+
 test('two documents with the same name are told apart, and one whose name cannot be read shows its whole token', async () => {
   const names = { '000': 'NDA', '001': 'NDA' };
   const { server } = modernServer({ fetch: async (url) => { const name = names[url.match(/token-(\d+)/)[1]]; return name ? reply(200, { name, status: 'pending' })() : reply(503, {})(); } });
@@ -2733,9 +2752,8 @@ test('two fields that would read the same in the form are refused before anythin
     ['update_document', docs(2).map((args) => ({ ...args, body: { 'its status': 'signed', name: 'NDA' } })), 'its status'],
     ['update_document', docs(2).map((args) => ({ ...args, body: { doc_token: 'another-token', 'body.doc_token': args.doc_token } })), 'body.doc_token'],
     ['create_webhook', HOOKS.map(({ body }) => ({ body: { ...body, 'config.url': 'https://good.example.com', config: { url: 'https://bad.example.com' } } })), 'config.url'],
-    // Also when each is in a call of its own, or they differ only where the form cuts a name or cannot show it.
+    // Also when each is in a call of its own, or they differ only in what the form cannot show.
     ['create_webhook', [{ body: { ...HOOKS[0].body, config: { url: 'a' } } }, { body: { ...HOOKS[1].body, 'config.url': 'b' } }], 'config.url'],
-    ['create_webhook', HOOKS.map(({ body }) => ({ body: { ...body, [`${'x'.repeat(50)}1`]: 'a', [`${'x'.repeat(50)}2`]: 'b' } })), `${'x'.repeat(39)}…`],
     ['create_webhook', HOOKS.map(({ body }) => ({ body: { ...body, 'url\u200b': 'https://good.example.com' } })), 'url'],
   ]) {
     const { server, asked, out } = modernServer({ fetch: repeatFetch([], refuse) });
