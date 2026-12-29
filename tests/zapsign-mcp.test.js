@@ -200,9 +200,25 @@ for (const [name, args, expected] of READS) {
   });
 }
 
+// The tools that are not one request of ZapSign's API, listed here by hand: any tool that is not in
+// this list must be one, and runs freely only if it is a GET. `reads` marks those that change
+// nothing and run without asking.
+const LOCAL = {
+  list_created_webhooks: { reads: true },
+};
+const LOCAL_READS = Object.keys(LOCAL).filter((name) => LOCAL[name].reads);
+const FREE = [...READS.map(([name]) => name), ...LOCAL_READS].sort();
+// How many tools a client that can approve every call is offered.
+const EVERY = require(SERVER).TOOLS.length + Object.keys(LOCAL).length;
+
+test('the tools that are not one request of the API are the ones listed above', () => {
+  const { LOCAL_TOOLS } = require(SERVER);
+  assert.deepEqual(Object.fromEntries(LOCAL_TOOLS.map((row) => [row.name, { reads: Boolean(row.reads) }])), LOCAL);
+});
+
 test('a client that has not said it is Claude Code is offered the reads and nothing else', async () => {
   const { tools } = (await call(quiet(), 'tools/list')).result;
-  assert.deepEqual(tools.map((t) => t.name).sort(), READS.map(([name]) => name).sort());
+  assert.deepEqual(tools.map((t) => t.name).sort(), FREE);
   assert.ok(tools.every((t) => t.annotations.readOnlyHint === true));
 });
 
@@ -483,6 +499,43 @@ test('a created webhook keeps its id in the registry, and the answer gives the i
   assert.equal(kept.id, 4815);
   assert.match(text, /4815/);
   for (const where of [root, 'webhooks.jsonl', 'state/zapsign-mcp']) assert.ok(!text.includes(where), `${where} is in the answer`);
+});
+
+// ZapSign has no request that lists webhooks, so the registry of the ones created here is what
+// says which ids exist; a webhook deleted here is marked there.
+test('list_created_webhooks lists what the registry holds, without the query of a URL, and asks nothing', async () => {
+  const root = temp('zs-');
+  let id = 100;
+  const server = await claude({ logRoot: root, readKey: () => 'k', fetch: async (url, init) => { id += 1; return reply(200, init.method === 'DELETE' ? {} : { id, url: 'https://user:pw@hooks.example/zs?secret=s3cr3t#f', type: 'doc_signed' })(); } });
+  for (let i = 0; i < 3; i += 1) await tool(server, 'create_webhook', { body: { url: 'https://hooks.example/zs', type: 'doc_signed' } });
+  await tool(server, 'delete_webhook', { body: { id: 102 } });
+  const r = await tool(quiet({ logRoot: root }), 'list_created_webhooks', {});
+  assert.equal(r.result.isError, undefined);
+  const [json, note] = r.result.content[0].text.split('\n\n');
+  const row = { type: 'doc_signed', url: 'https://hooks.example/zs', created_at: '2026-10-09T12:00:00.000Z' };
+  assert.deepEqual(JSON.parse(json), [{ id: 101, ...row }, { id: 102, ...row, deleted_at: '2026-10-09T12:00:00.000Z' }, { id: 103, ...row }]);
+  assert.match(note, /only .* created with this server.*panel/i);
+  assert.ok(!r.result.content[0].text.includes(root));
+});
+
+test('list_created_webhooks says so when none was created, and skips a line it cannot read', async () => {
+  const root = temp('zs-');
+  assert.match((await tool(quiet({ logRoot: root }), 'list_created_webhooks', {})).result.content[0].text, /^No webhook has been created/);
+  fs.mkdirSync(path.join(root, 'sandbox'));
+  fs.writeFileSync(path.join(root, 'sandbox', 'webhooks.jsonl'), '{"time":"2026-10-01T00:00:00Z","id":7,"url":"not a link"}\n{"id"\n[]\n{"time":"2026-10-02T00:00:00Z","id":"9","deleted":true}\n');
+  const [json] = (await tool(quiet({ logRoot: root }), 'list_created_webhooks', {})).result.content[0].text.split('\n\n');
+  assert.deepEqual(JSON.parse(json), [{ id: 7, type: null, url: null, created_at: '2026-10-01T00:00:00Z' }]);
+});
+
+test('a webhook that ZapSign did not delete is not marked, and one whose mark could not be kept is said', async () => {
+  const root = temp('zs-');
+  const registry = path.join(root, 'sandbox', 'webhooks.jsonl');
+  await tool(await claude({ logRoot: root, readKey: () => 'k', fetch: reply(404, { detail: 'Not found.' }) }), 'delete_webhook', { body: { id: 7 } });
+  assert.equal(fs.existsSync(registry), false);
+  fs.mkdirSync(registry);
+  const r = await tool(await claude({ logRoot: root, readKey: () => 'k', fetch: async () => new Response(null, { status: 204 }) }), 'delete_webhook', { body: { id: 7 } });
+  assert.equal(r.result.isError, undefined);
+  assert.match(r.result.content[0].text, /Webhook 7 was deleted, but .*registry/);
 });
 
 test('production keeps its own log folder', async () => {
@@ -796,9 +849,11 @@ test('create_document tells the agent about Markdown and signer groups', () => {
 
 test('a GET is free and anything else asks first: names, marks and the example settings agree, tool by tool', async () => {
   const { tools } = (await call(await claude(), 'tools/list')).result;
-  assert.equal(tools.length, TOOLS.length);
+  // A Claude Code that asks by itself is not offered the local tools that ask: only a form of this
+  // server says what they do.
+  assert.deepEqual(tools.map((listed) => listed.name).sort(), [...TOOLS.map((row) => row.name), ...LOCAL_READS].sort());
   for (const listed of tools) {
-    const reads = TOOLS.find((row) => row.name === listed.name).method === 'GET';
+    const reads = LOCAL_READS.includes(listed.name) || TOOLS.find((row) => row.name === listed.name).method === 'GET';
     assert.match(listed.name, reads ? /^(get|list)_/ : /^(?!get_|list_|read_)/);
     assert.equal(Boolean(listed._meta && listed._meta['anthropic/requiresUserInteraction'] === true), !reads, `${listed.name}: asks-first mark`);
     assert.equal(listed.annotations.readOnlyHint, reads, `${listed.name}: read-only hint`);
@@ -820,7 +875,7 @@ for (const client of [undefined, { name: 'cursor-vscode', version: '1' }, { name
     const server = quiet();
     if (client) await hello(server, client);
     const { tools } = (await call(server, 'tools/list')).result;
-    assert.deepEqual(tools.map((listed) => listed.name).sort(), READS.map(([name]) => name).sort());
+    assert.deepEqual(tools.map((listed) => listed.name).sort(), FREE);
     const r = await tool(server, 'delete_document', { doc_token: DOC_TOKEN });
     assert.equal(r.result.isError, true);
     assert.match(r.result.content[0].text, /Claude Code/);
@@ -903,7 +958,7 @@ test('a write in production goes to the production host, with the production key
     readKey: (settings) => { seen.push(settings.keychain); return 'k-prod'; },
     fetch: async (url, init) => { seen.push(`${init.method} ${url}`, init.headers.Authorization); return reply(200, { ok: true })(); },
   });
-  assert.equal((await call(server, 'tools/list')).result.tools.length, TOOLS.length);
+  assert.equal((await call(server, 'tools/list')).result.tools.length, TOOLS.length + LOCAL_READS.length);
   const r = await tool(server, 'reprocess_document', { doc_token: DOC_TOKEN, body: { send_webhook: true } });
   assert.equal(r.result.isError, undefined);
   assert.deepEqual(seen, ['zapsign-mcp-prod', `POST https://api.zapsign.com.br/api/v1/docs/${DOC_TOKEN}/reprocess-doc/`, 'Bearer k-prod']);
@@ -920,7 +975,7 @@ test('a read-only environment offers the reads alone, and a write called anyway 
       fetch: async (url, init) => { seen.push(`${init.method} ${url}`); return reply(200, {})(); },
     });
     const { tools } = (await call(server, 'tools/list')).result;
-    assert.deepEqual(tools.map((listed) => listed.name).sort(), READS.map(([name]) => name).sort());
+    assert.deepEqual(tools.map((listed) => listed.name).sort(), FREE);
     const r = await tool(server, 'delete_signer', { signer_token: DOC_TOKEN });
     assert.equal(r.result.isError, true);
     assert.match(r.result.content[0].text, /read-only/);
@@ -1069,7 +1124,7 @@ test('documents, signer groups, signers and templates are backed up before they 
 test('a write that keeps a copy says so to the agent, and the others do not', async () => {
   const { tools } = (await call(await claude(), 'tools/list')).result;
   for (const listed of tools) {
-    const row = TOOLS.find((candidate) => candidate.name === listed.name);
+    const row = TOOLS.find((candidate) => candidate.name === listed.name) || {};
     assert.equal(listed.description.includes("The version before the change is kept in the user's log."), Boolean(row.backup), listed.name);
   }
 });
@@ -1201,7 +1256,7 @@ const WRITE_NAMES = TOOLS.filter((row) => row.method !== 'GET').map((row) => row
 test('a client that can show a form is offered every write, in sandbox and in prod', async () => {
   for (const environment of ['sandbox', 'prod']) {
     const { server } = await formClient({ environment });
-    assert.equal((await call(server, 'tools/list')).result.tools.length, TOOLS.length, environment);
+    assert.equal((await call(server, 'tools/list')).result.tools.length, EVERY, environment);
   }
 });
 
@@ -1226,7 +1281,7 @@ for (const [why, options] of [
   test(`a client that ${why} is offered the reads only`, async () => {
     const { server, out } = await formClient({}, options);
     const listed = (await call(server, 'tools/list')).result.tools.map((row) => row.name);
-    assert.deepEqual(listed.sort(), READS.map(([name]) => name).sort());
+    assert.deepEqual(listed.sort(), FREE);
     const r = await tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
     assert.equal(r.result.isError, true);
     assert.deepEqual(forms(out), []);
@@ -1235,7 +1290,7 @@ for (const [why, options] of [
 
 test('elicitation that lists its modes counts when it lists forms', async () => {
   const { server } = await formClient({}, { capabilities: { elicitation: { form: {}, url: {} } } });
-  assert.equal((await call(server, 'tools/list')).result.tools.length, TOOLS.length);
+  assert.equal((await call(server, 'tools/list')).result.tools.length, EVERY);
 });
 
 test('a write waits for its form: nothing leaves until the user ticks the box and accepts', async () => {
@@ -1379,7 +1434,7 @@ test('a write without a key asks nothing: the form comes only when the call coul
 test('without a way to write to the client, a client that declares forms is offered the reads only', async () => {
   const server = quiet();
   await call(server, 'initialize', { protocolVersion: '2025-06-18', capabilities: { elicitation: {} }, clientInfo: { name: 'Cursor', version: '1' } });
-  assert.equal((await call(server, 'tools/list')).result.tools.length, READS.length);
+  assert.equal((await call(server, 'tools/list')).result.tools.length, FREE.length);
 });
 
 test('an answer to a request this server never sent is dropped without a reply', async () => {
@@ -1417,7 +1472,7 @@ test('the real command sends the form on its own output and acts on the answer r
   await seen((line) => line.id === 1);
   write({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   const list = await seen((line) => line.id === 2);
-  assert.equal(list.result.tools.length, TOOLS.length);
+  assert.equal(list.result.tools.length, EVERY);
   // Declined, and about nothing that has a name to read, so nothing goes to ZapSign: the test never
   // reaches the network.
   write({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'add_timestamp', arguments: { body: { url: 'https://example.com/a.pdf' } } } });
@@ -1521,7 +1576,7 @@ test('a modern request without its capabilities is invalid', async () => {
 test('a modern list needs no initialize, says it is complete, how long to keep it, and who answered', async () => {
   const r = await modernCall(quiet(), 'tools/list');
   assert.equal(r.result.resultType, 'complete');
-  assert.equal(r.result.tools.length, TOOLS.length);
+  assert.equal(r.result.tools.length, EVERY);
   assert.ok(Number.isInteger(r.result.ttlMs) && r.result.ttlMs > 0);
   assert.equal(r.result.cacheScope, 'private');
   assert.equal(r.result._meta[SERVER_INFO].name, 'zapsign-sandbox');
@@ -1533,7 +1588,7 @@ test('a modern list offers what the client can approve, in the order the legacy 
   assert.deepEqual(await names({}), legacy);
   assert.deepEqual(await names({ capabilities: { elicitation: {} } }), legacy);
   assert.deepEqual(await names({ capabilities: {}, name: 'claude-code' }), legacy);
-  assert.deepEqual(await names({ capabilities: {} }), READS.map(([name]) => name).filter((name) => legacy.includes(name)).sort((a, b) => legacy.indexOf(a) - legacy.indexOf(b)));
+  assert.deepEqual(await names({ capabilities: {} }), FREE.filter((name) => legacy.includes(name)).sort((a, b) => legacy.indexOf(a) - legacy.indexOf(b)));
   assert.deepEqual(await names({ capabilities: { elicitation: { url: {} } } }), await names({ capabilities: {} }));
   assert.deepEqual(await names({ capabilities: { elicitation: {} }, name: null }), legacy);
 });
@@ -1701,7 +1756,7 @@ const CLAUDE = { name: 'claude-code' };
 test('Claude Code gets the form too, with only Accept or Decline to answer, and no mark that would make it ask twice', async () => {
   const { server, asked } = modernServer();
   const listed = (await modernCall(server, 'tools/list', {}, CLAUDE)).result.tools;
-  assert.equal(listed.length, TOOLS.length);
+  assert.equal(listed.length, EVERY);
   assert.ok(listed.every((row) => row._meta === undefined));
   const args = { doc_token: DOC_TOKEN, body: BODY };
   const first = await modernTool(server, 'add_signer', args, {}, CLAUDE);
@@ -1788,7 +1843,7 @@ test('the real command, modern: it answers the probe, lists its tools and answer
   const lines = run.stdout.trim().split('\n').map((line) => JSON.parse(line));
   assert.deepEqual(lines.map((line) => line.id), [1, 2, 3]);
   assert.deepEqual(lines[0].result.supportedVersions, [MODERN]);
-  assert.equal(lines[1].result.tools.length, TOOLS.length);
+  assert.equal(lines[1].result.tools.length, EVERY);
   assert.equal(lines[2].result.resultType, 'input_required');
   assert.deepEqual(fs.readdirSync(logs), []);
 });
@@ -1942,7 +1997,7 @@ test('the real command reads the level when it starts, and says on stderr when i
   const list = `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: { _meta: modernMeta({ capabilities: {}, name: 'other' }) } })}\n`;
   for (const [environment, value, writes, said] of [['prod', 'none', WRITE_NAMES.length, /^$/], ['prod', 'nothing', 0, /ZAPSIGN_PROD_APPROVAL is "nothing", not one of all, destructive, none; every write will ask first/], ['sandbox', 'none', 0, /^$/]]) {
     const run = spawnSync(process.execPath, [SERVER, environment], { input: list, encoding: 'utf8', env: { ...withoutKeys, ZAPSIGN_PROD_APPROVAL: value } });
-    assert.equal(JSON.parse(run.stdout).result.tools.length, READS.length + writes, `${environment} ${value}`);
+    assert.equal(JSON.parse(run.stdout).result.tools.length, FREE.length + writes, `${environment} ${value}`);
     assert.match(run.stderr, said);
   }
 });

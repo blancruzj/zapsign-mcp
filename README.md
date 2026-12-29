@@ -221,6 +221,7 @@ Reads (run freely):
 | `get_partner_plans_csv` | `GET /api/v1/info-plan/partners-csv/` |
 | `get_background_check` | `GET /api/v1/checks/{check_id}/` |
 | `get_background_check_details` | `GET /api/v1/checks/{check_id}/details/` |
+| `list_created_webhooks` | None: it reads the registry of the webhooks created with this server |
 
 Writes (in both environments, and each call asks first unless you [chose otherwise](#how-much-it-asks)):
 
@@ -305,7 +306,9 @@ Every call is kept whole, with its arguments and ZapSign's full answer, in
   before the change is sent; the line of the change carries the same `before`;
 - folders `0700`, files `0600`;
 - `webhooks.jsonl` keeps the id of every webhook created, and is never pruned: ZapSign has no request that
-  lists webhooks, and the id is the only way to delete one.
+  lists webhooks, and the id is the only way to delete one. `list_created_webhooks` shows it to the agent
+  (id, type, date and the URL without its query), and a webhook deleted with `delete_webhook` is marked there.
+  It knows nothing of the webhooks created in ZapSign's panel or on another computer.
 
 The answer the agent gets names the log entry's id, never the folder. The `Read` deny rule keeps Claude
 Code's file tools out of it, and the file commands Claude Code recognises in Bash (`cat`, `head`, `tail`);

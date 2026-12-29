@@ -34,7 +34,8 @@
 // shows). The full answer is kept for the user in the XDG state folder, zapsign-mcp/sandbox/ or
 // prod/ under $XDG_STATE_HOME or ~/.local/state, one file per day, 30 days. A created webhook's
 // id is kept as well, in webhooks.jsonl there, which is never pruned: ZapSign has no request
-// that lists webhooks and the id is the only way to delete one later. No answer says where
+// that lists webhooks and the id is the only way to delete one later (list_created_webhooks
+// reads that file, and asks ZapSign nothing). No answer says where
 // that folder is, and the agent's settings should deny reading it: the unfiltered answers are
 // the user's to read. Starting the server sends nothing, reads no key and writes no file.
 //
@@ -237,7 +238,7 @@ const TOOLS = [
   write('create_webhook', 'POST', '/api/v1/user/company/webhook/',
     'Registers a webhook and saves the id it returns to the webhook registry kept for the user, since ZapSign has no request that lists webhooks and the id is the only way to delete one later. Body: url, type, and optionally doc_token and headers[].'),
   write('delete_webhook', 'DELETE', '/api/v1/user/company/webhook/delete/',
-    'Deletes a webhook. Body: id.', { destructive: true }),
+    'Deletes a webhook. Body: id, as list_created_webhooks gives it for one created here.', { destructive: true }),
   write('create_webhook_header', 'POST', '/api/v1/user/company/webhook/header/',
     'Adds headers to a webhook. Body: id of the webhook, headers[].'),
   write('delete_webhook_header', 'DELETE', '/api/v1/user/company/webhook/header/delete/',
@@ -262,7 +263,10 @@ const TOOLS = [
 // (`localCalls`). They take the arguments listed here. One that is not a read (`reads`) asks as
 // the writes do, but only in a form of this server, since nothing else would say what it does.
 const local = (name, properties, required, description, options = {}) => ({ name, local: true, properties, required, description, ...options });
-const LOCAL_TOOLS = [];
+const LOCAL_TOOLS = [
+  local('list_created_webhooks', {}, [],
+    'The webhooks created with this server on this computer: id, type, URL without its query, when each was created and, if it was deleted here, when. ZapSign has no request that lists webhooks: one created in its panel or by other means is not here, and one deleted there still is.', { reads: true }),
+];
 const toolNamed = (name) => TOOLS.find((tool) => tool.name === name) || LOCAL_TOOLS.find((tool) => tool.name === name);
 
 const reads = (tool) => (tool.local ? Boolean(tool.reads) : tool.method === 'GET');
@@ -731,20 +735,65 @@ function createServer({
 
   // A webhook is deleted by the id ZapSign gives when it is created, and nothing lists
   // webhooks. So each created webhook's id goes into webhooks.jsonl, whose name is not a date
-  // and so outlives the 30-day pruning: one line per webhook, the id always recoverable.
-  function rememberWebhook(body) {
-    const id = body !== null && typeof body === 'object' ? body.id : undefined;
-    if (id === undefined || id === null) return '\n\nZapSign returned no id for this webhook; without one it cannot be deleted later.';
-    const dir = path.join(logRoot, settings.logDir);
-    const file = path.join(dir, 'webhooks.jsonl');
+  // and so outlives the 30-day pruning: one line per webhook, the id always recoverable, and one
+  // more when it is deleted here. Null when the line was kept, else why it was not.
+  const registry = path.join(logRoot, settings.logDir, 'webhooks.jsonl');
+  function register(line) {
+    const dir = path.dirname(registry);
     try {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       fs.chmodSync(dir, 0o700);
-      fs.appendFileSync(file, `${JSON.stringify({ time: now().toISOString(), id, url: body.url, type: body.type })}\n`, { mode: 0o600 });
-      return `\n\nWebhook id ${id} saved to the user's webhook registry — delete it later with delete_webhook { "id": ${id} }.`;
+      fs.appendFileSync(registry, `${JSON.stringify({ time: now().toISOString(), ...line })}\n`, { mode: 0o600 });
+      return null;
     } catch (error) {
-      return `\n\nWebhook id ${id} could NOT be saved to the registry (${error.code || error.name}); write it down to be able to delete it later.`;
+      return error.code || error.name;
     }
+  }
+  function rememberWebhook(body) {
+    const id = isObject(body) ? body.id : undefined;
+    if (id === undefined || id === null) return '\n\nZapSign returned no id for this webhook; without one it cannot be deleted later.';
+    const why = register({ id, url: body.url, type: body.type });
+    return why === null
+      ? `\n\nWebhook id ${id} saved to the user's webhook registry — delete it later with delete_webhook { "id": ${id} }.`
+      : `\n\nWebhook id ${id} could NOT be saved to the registry (${why}); write it down to be able to delete it later.`;
+  }
+  function forgetWebhook(id) {
+    const why = register({ id, deleted: true });
+    return why === null ? '' : `\n\nWebhook ${id} was deleted, but that could not be written in the user's webhook registry (${why}): list_created_webhooks will still show it.`;
+  }
+  // The registry, one row per webhook in the order they were created. The query of a URL may hold
+  // a secret, as may a user and password in it: the row says neither.
+  function listCreatedWebhooks() {
+    let text = '';
+    try {
+      text = fs.readFileSync(registry, 'utf8');
+    } catch (error) {
+      if (error.code !== 'ENOENT') return failure(`The user's webhook registry could not be read (${error.code || error.name}).`);
+    }
+    const rows = new Map();
+    for (const line of text.split('\n')) {
+      let kept;
+      try {
+        kept = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!isObject(kept) || kept.id === undefined) continue;
+      const id = String(kept.id);
+      if (kept.deleted === true) {
+        if (rows.has(id)) rows.get(id).deleted_at = kept.time;
+        continue;
+      }
+      let url = null;
+      try {
+        const { origin, pathname } = new URL(kept.url);
+        url = `${origin}${pathname}`;
+      } catch { /* a URL that cannot be read is not shown */ }
+      rows.set(id, { id: kept.id, type: kept.type ?? null, url, created_at: kept.time });
+    }
+    const only = 'These are only the webhooks created with this server on this computer. ZapSign has no request that lists webhooks: the others, and whether ZapSign still calls these, are seen in its panel.';
+    if (rows.size === 0) return { content: [{ type: 'text', text: `No webhook has been created with this server in ${environment}, on this computer. ZapSign has no request that lists webhooks: any other is seen in its panel.` }] };
+    return { content: [{ type: 'text', text: `${JSON.stringify([...rows.values()], null, 2)}\n\n${only}` }] };
   }
 
   async function callTool(params, requestId, who = session) {
@@ -857,14 +906,18 @@ function createServer({
   }
 
   // What the tools that are not one request do, by their name.
-  const localCalls = {};
+  const localCalls = {
+    list_created_webhooks: listCreatedWebhooks,
+  };
 
   // An answer of ZapSign, kept whole for the user and filtered for the agent.
   function deliver(tool, args, status, text, extra = {}) {
     const fine = status >= 200 && status < 300;
+    // Whatever a 2xx says, the webhook is gone.
+    const gone = fine && tool.name === 'delete_webhook' && isObject(args.body) ? forgetWebhook(args.body.id) : '';
     if (text.trim() === '') {
       const kept = record(tool.name, args, status, null, extra);
-      const said = `ZapSign (${environment}) answered ${status} with no content.\n\n${kept.note}`;
+      const said = `ZapSign (${environment}) answered ${status} with no content.${gone}\n\n${kept.note}`;
       return fine ? { content: [{ type: 'text', text: said }] } : failure(said);
     }
     let body;
@@ -875,12 +928,12 @@ function createServer({
       // A CSV is the answer of a tool that asks for one: its documented columns are shown.
       if (tool.csv && fine) return { content: [{ type: 'text', text: `${filterCsv(text)}\n\n${kept.note}` }] };
       // Any other text is not shown. A 2xx still means it was done: a write is not to be sent again.
-      const said = `ZapSign (${environment}) answered ${status} with something that is not JSON.\n\n${kept.note}`;
+      const said = `ZapSign (${environment}) answered ${status} with something that is not JSON.${gone}\n\n${kept.note}`;
       return fine ? { content: [{ type: 'text', text: said }] } : failure(said);
     }
     const kept = record(tool.name, args, status, body, extra);
     if (!fine) return failure(`ZapSign (${environment}) answered ${status}: ${JSON.stringify(filter(body, { error: true }))}\n\n${kept.note}`);
-    const note = tool.name === 'create_webhook' ? rememberWebhook(body) : '';
+    const note = tool.name === 'create_webhook' ? rememberWebhook(body) : gone;
     return { content: [{ type: 'text', text: `${JSON.stringify(filter(body), null, 2)}${note}\n\n${kept.note}` }] };
   }
 
