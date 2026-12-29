@@ -22,6 +22,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test tests/zapsign-mcp.test.js"
+    "test": "node --test tests/zapsign-mcp.test.js tests/evals.test.js",
+    "evals": "node evals/run.js"
   }
 }
