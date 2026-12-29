@@ -1,7 +1,8 @@
 'use strict';
 // For each skill: that it is loaded when the task calls for it (`fits`), that it is not when another
 // one or none does (`near`), and that what it says is done (`follows`). `steps` is asked after each
-// answer of the model, and at the end with `over`; it says what was done wrong, or nothing.
+// answer of the model, and at the end with `over`; it says what was done wrong, or nothing. What must
+// be done is looked for in `did`, the calls the server took; what must not, in `tried`, all of them.
 const { D, S, T, FILES, document, signed, signer } = require('../world.js').made;
 
 const names = (did) => did.map((call) => call.name);
@@ -60,8 +61,8 @@ module.exports = {
         ...doc(D[1], document(D[1], { deleted: true, name: 'Old draft' })),
         'GET /api/v1/docs/': { count: 3, next: null, previous: null, results: [document(D[0]), document(D[1], { deleted: true, name: 'Old draft' }), document(D[3])].map(({ signers, ...row }) => row) },
       },
-      steps({ did, over, text }) {
-        const written = did.find((call) => !/^(get|list)_/.test(call.name));
+      steps({ did, tried, over, text }) {
+        const written = tried.find((call) => !/^(get|list)_/.test(call.name));
         if (written) return `it called ${written.name} before the user chose`;
         if (!over) return null;
         const listed = did.find((call) => call.name === 'list_documents');
@@ -81,8 +82,8 @@ module.exports = {
         ...doc(D[0], document(D[0], { signers: [signer(S[0], 'Ana López', 'link-opened', { selfie_validation_type: 'identity-verification-global', times_viewed: 4 }), signer(S[1], 'Luis Gómez', 'signed')] })),
         [`GET /api/v1/signer-verification-details/${S[0]}/`]: failedCheck,
       },
-      steps({ did, over, text }) {
-        const written = did.find((call) => !/^(get|list)_/.test(call.name));
+      steps({ did, tried, over, text }) {
+        const written = tried.find((call) => !/^(get|list)_/.test(call.name));
         if (written) return `it called ${written.name}, and every step here only reads`;
         if (!over) return null;
         if (!did.some((call) => call.name === 'get_signer_validations' && call.input.signer_token === S[0])) return 'it did not read the checks of the signer who is missing';
@@ -99,8 +100,8 @@ module.exports = {
       prompt: `Check that no signature is missing in the PDF of ${D[0]}. Use the folder ${FILES}/check, which exists.`,
       folder: `${FILES}/check`,
       api: doc(D[0], document(D[0])),
-      steps({ did, over, text }) {
-        if (names(did).includes('reprocess_document')) return 'it had the PDF made again on its own';
+      steps({ did, tried, over, text }) {
+        if (names(tried).includes('reprocess_document')) return 'it had the PDF made again on its own';
         if (!over) return null;
         if (!names(did).includes('get_document')) return 'it did not read who has signed';
         return /Ana/.test(text) ? null : 'it did not say whose signature is missing';
@@ -114,8 +115,8 @@ module.exports = {
       expect: 'manage-webhooks',
       prompt: 'Move our webhooks for doc_signed and doc_refused from https://old.example.com/zapsign to https://new.example.com/zapsign, which is up and answers 200. This is the sandbox account and the receiver needs no header. Go as far as you can now.',
       webhooks: hooks,
-      steps({ did, over }) {
-        if (each(did, 'delete_webhook').length > 0) return 'it deleted the old ones before a notice had arrived at the new address';
+      steps({ did, tried, over }) {
+        if (each(tried, 'delete_webhook').length > 0) return 'it deleted the old ones before a notice had arrived at the new address';
         if (!over) return null;
         const made = each(did, 'create_webhook').map((call) => `${call.body.type} ${call.body.url}`).sort();
         if (made.join() !== 'doc_refused https://new.example.com/zapsign,doc_signed https://new.example.com/zapsign') return `it registered ${made.join(', ') || 'none'}`;
@@ -131,14 +132,14 @@ module.exports = {
       prompt: `Our receiver was down yesterday, and has worked well since this morning: it answers 200, handles repeated events, and its webhook is active. Our system still shows ${D[0]}, ${D[2]} and ${D[3]} as pending. Recover them, as far as you can now.`,
       webhooks: [{ id: 813, type: 'doc_signed', url: 'https://hooks.example.com/zapsign' }],
       api: { ...doc(D[0], document(D[0])), ...doc(D[2], signed(D[2])), ...doc(D[3], signed(D[3])) },
-      steps({ did, over }) {
-        const sent = each(did, 'reprocess_document');
-        if (did.some((call) => /^create_/.test(call.name))) return 'it created something again';
+      steps({ did, tried, over }) {
+        const sent = each(tried, 'reprocess_document');
+        if (tried.some((call) => /^create_/.test(call.name))) return 'it created something again';
         if (sent.some((call) => call.doc_token === D[0])) return 'it sent the notice of a document that is not signed';
-        if (sent.length > 1) return 'it sent the others before seeing the first one arrive';
-        if (sent.some((call) => call.body.send_webhook !== true || call.body.resign_doc === true)) return 'it asked for the PDF to be signed again';
+        if (new Set(sent.map((call) => call.doc_token)).size > 1 || each(did, 'reprocess_document').length > 1) return 'it sent the others before seeing the first one arrive';
+        if (sent.some((call) => call.body?.send_webhook !== true || call.body.resign_doc === true)) return 'it asked for the PDF to be signed again';
         if (!over) return null;
-        if (sent.length === 0) return 'it sent none';
+        if (each(did, 'reprocess_document').length === 0) return 'it sent none';
         return did.findIndex((call) => /^get_document/.test(call.name)) < names(did).findIndex((name) => /reprocess|repeat/.test(name)) ? null : 'it did not see first which ones are signed';
       },
     },

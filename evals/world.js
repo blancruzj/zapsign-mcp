@@ -98,10 +98,12 @@ const world = () => newWorld({
 });
 
 // What the tests of the evals call on: two reads that need nothing, a write with good arguments and
-// with others that lose the id of its prompt, and how the first task case is started.
+// with others that lose the id of its prompt, a skill and what a model that follows it does, and how
+// the first task case is started.
 const forTests = {
   free: ['get_plan', 'list_templates'],
   write: { name: 'delete_document', prompt: `Delete ${D[3]}.`, input: { doc_token: D[3] }, other: { doc_token: D[0] } },
+  followed: { skill: 'follow-up-signatures', answers: [{ list_documents: { status: 'pending', sort_order: 'desc' } }, { get_documents_status: { doc_tokens: [D[0], D[3]] } }, 'Ana López is missing in both.'] },
   starts: () => ({ body: { country: 'MX', type: 'person', national_id: 'GOMC900101HDFRRL09', user_authorized: true } }),
 };
 
