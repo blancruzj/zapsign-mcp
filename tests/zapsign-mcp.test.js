@@ -2269,6 +2269,25 @@ test('a skill names only tools this server has, and links only to files it bring
   }
 });
 
+// What these skills must not lose: each comes from something seen with real documents.
+for (const [name, ...must] of [
+  ['investigate-signature', /`get_document`[\s\S]*`get_signer_validations`[\s\S]*`get_document_audit_trail`/, 'attempted_deceit_device_screen_used', 'signer_name_does_not_match',
+    'presented_document_tampered_document_similarity_to_specimen', 'person_showing_the_document_does_not_match_document_photo', 'give its name as it came'],
+  ['recover-missed-webhooks', '"send_webhook": true, "resign_doc": false', 'Never create the document again', 'One first', '`repeat_write`', 'A notice can come late'],
+  ['manage-webhooks', '`repeat_write`', '`list_created_webhooks`', 'does not list webhooks', 'at least half of a day', 'more than 90 %', "ZapSign's panel"],
+  ['check-signed-pdf', '`download_documents`', 'pdftotext -bbox', "anchor's text stays in the PDF after signing", 'does not prove', '`sha256`', 'Do not copy what the PDF holds about people', 'If there are none, say so'],
+]) {
+  test(`the skill ${name} keeps what it is for`, () => {
+    const text = fs.readFileSync(path.join(SKILLS, name, 'SKILL.md'), 'utf8');
+    for (const one of must) assert.ok(one instanceof RegExp ? one.test(text) : text.includes(one), String(one));
+  });
+}
+
+test('the README lists every skill', () => {
+  const readme = fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
+  for (const name of fs.readdirSync(SKILLS)) assert.ok(readme.includes(`| \`${name}\` |`), name);
+});
+
 test('a skill or a file that is not there is an invalid parameter, and no address leads out of the skills', async () => {
   for (const method of ['skills/get', 'resources/read']) {
     for (const uri of ['skill://nope/SKILL.md', 'skill://send-for-signature/../../package.json', 'file:///etc/passwd', '', undefined, 7]) {

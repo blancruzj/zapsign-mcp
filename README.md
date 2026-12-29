@@ -9,8 +9,8 @@ working with an AI agent without handing it your signers' personal data:
   in Claude Code, VS Code, Cursor or any client with MCP forms (elicitation), and sends nothing to ZapSign
   unless you accept. [Three levels](#how-much-it-asks) say how much it asks.
 - **Skills included.** The server brings its own instructions for whole jobs (sending a document for
-  signature, chasing pending signatures, creating from a template), which Claude Code and other clients load
-  when the task calls for them. See [Skills](#skills).
+  signature, chasing pending ones, finding out why one failed, checking the signed PDF, managing webhooks), which
+  Claude Code and other clients load when the task calls for them. See [Skills](#skills).
 - **Long work in the background.** A background check or a download of PDFs becomes an MCP task: you keep
   working and the agent gets the result when it ends.
 - **The signed PDFs, when you say so.** The links of the files stay hidden; `download_documents` brings the PDFs to a
@@ -198,6 +198,10 @@ see them, such as `/zapsign-sandbox:send-for-signature`, or ask for the job and 
 | `send-for-signature` | Sending a PDF, a DOCX or a text to be signed: who signs, how they prove who they are, in what order and where on the page |
 | `follow-up-signatures` | Finding what is still pending, who is missing and why, and reminding, extending or fixing it |
 | `create-from-template` | Filling a template's variables, for one person or a list |
+| `investigate-signature` | Why one document or signer is stuck or failed, and what the reason of a failed identity check means |
+| `check-signed-pdf` | Whether every signature is in the PDF itself, and in its place |
+| `manage-webhooks` | Registering the events of an environment, moving them to another address and retiring the old ones |
+| `recover-missed-webhooks` | Documents signed at ZapSign that the system receiving its webhooks still shows as pending |
 
 They are the files of [`skills/`](skills), the same for every user and environment. They only tell the agent how
 to use the tools: every write they lead to still asks as above. Before Claude loads one by itself it may ask

@@ -53,6 +53,8 @@ Do not remind people in production just because a document is old. The user deci
 
 ## 4. When an identity check failed
 
+`investigate-signature` goes through this in detail. In short:
+
 1. `get_signer_validations` with the signer's token: which check failed and its reason.
 2. Tell the user in plain words, for example that the identity document had expired or the photo was blurred.
 3. After three failures the signer is blocked. `reset_signer_validation_attempts` gives them three more. The new checks are charged, so say so first. A 400 answer means they still have attempts left.

@@ -35,4 +35,4 @@ Create the document first, take each signer's `token` from the answer, then call
 - `type` is `signature`, or `visto` for initials.
 - Each call replaces every placement made before, so send all of them together. An empty list removes them.
 
-You cannot see the page through this server. Say where you put each signature and ask the user to look at it in ZapSign before it is signed.
+To see the page, `download_documents` with `version: "original"` brings the file to a folder, if the user approves it, and the PDF tools of this computer make an image of it. Without that you cannot see it: say where you put each signature and ask the user to look at it in ZapSign before it is signed.
