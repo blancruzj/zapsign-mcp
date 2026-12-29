@@ -257,7 +257,14 @@ const TOOLS = [
     'Partner API: blocks or unblocks a client account. Body: client_api_token, payment_status.', { destructive: true }),
 ];
 
-const reads = (tool) => tool.method === 'GET';
+// Tools that are not one request of ZapSign's API: what each does is written in createServer
+// (`localCalls`). They take the arguments listed here. One that is not a read (`reads`) asks as
+// the writes do, but only in a form of this server, since nothing else would say what it does.
+const local = (name, properties, required, description, options = {}) => ({ name, local: true, properties, required, description, ...options });
+const LOCAL_TOOLS = [];
+const toolNamed = (name) => TOOLS.find((tool) => tool.name === name) || LOCAL_TOOLS.find((tool) => tool.name === name);
+
+const reads = (tool) => (tool.local ? Boolean(tool.reads) : tool.method === 'GET');
 const pathNames = (tool) => [...tool.template.matchAll(/\{(\w+)\}/g)].map((found) => found[1]);
 const routeOf = (tool, args) => tool.template.replace(/\{(\w+)\}/g, (_, name) => encodeURIComponent(args[name]));
 // The files a tool takes from this computer by their path (`file` in TOOLS), so that a document
@@ -271,6 +278,7 @@ const kindsOf = (tool) => tool.file.map((kind) => FILE_KINDS[kind].called).join(
 // The fields by which a body gives the document itself.
 const SOURCES = ['url_pdf', 'base64_pdf', 'url_docx', 'base64_docx', 'docx_url', 'markdown_text'];
 function properties(tool) {
+  if (tool.local) return tool.properties;
   const result = {};
   for (const name of pathNames(tool)) result[name] = IN_PATH[name];
   Object.assign(result, tool.query);
@@ -284,7 +292,7 @@ function properties(tool) {
   if (tool.body === 'required') result.body = { type: 'object', description: 'The JSON body of the request, sent to ZapSign as it is' };
   return result;
 }
-const required = (tool) => [...pathNames(tool), ...(tool.upload ? ['file_path'] : []), ...(tool.body === 'required' ? ['body'] : [])];
+const required = (tool) => (tool.local ? tool.required : [...pathNames(tool), ...(tool.upload ? ['file_path'] : []), ...(tool.body === 'required' ? ['body'] : [])]);
 
 // Which writes wait for the user's approval, by what the installer chose: a read never does.
 const LEVELS = ['all', 'destructive', 'none'];
@@ -312,6 +320,31 @@ const definition = (tool, asks, marked) => ({
 
 const failure = (text) => ({ content: [{ type: 'text', text }], isError: true });
 
+// How a value breaks the rule of its argument, or null.
+function misfit(what, value, rule) {
+  if (rule.type === 'integer' && !(Number.isInteger(value) && value >= (rule.minimum ?? value))) {
+    return `${what} must be a whole number, ${rule.minimum} or more`;
+  }
+  if (rule.type === 'boolean' && typeof value !== 'boolean') return `${what} must be true or false`;
+  if (rule.type === 'object' && !isObject(value)) return `${what} must be an object`;
+  if (rule.type === 'array') {
+    if (!Array.isArray(value)) return `${what} must be a list`;
+    if (value.length < rule.minItems || value.length > rule.maxItems) return `${what} must hold ${rule.minItems} to ${rule.maxItems} items, not ${value.length}`;
+    for (const [i, item] of value.entries()) {
+      const wrong = misfit(`${what}, item ${i + 1},`, item, rule.items);
+      if (wrong) return wrong;
+    }
+  }
+  if (rule.type === 'string') {
+    if (typeof value !== 'string') return `${what} must be text`;
+    if (rule.pattern && !new RegExp(rule.pattern).test(value)) {
+      return `${what} is not ${rule.pattern === EMAIL_ADDRESS ? 'an email address' : 'a token (letters, digits and hyphens)'}`;
+    }
+    if (rule.enum && !rule.enum.includes(value)) return `${what} must be one of: ${rule.enum.join(', ')}`;
+  }
+  return null;
+}
+
 // What is wrong with the arguments of a call, or null. Nothing a tool does not document is
 // ever passed on to ZapSign.
 function problem(tool, args) {
@@ -324,21 +357,8 @@ function problem(tool, args) {
     if (args[name] === undefined) return `'${name}' is missing`;
   }
   for (const [name, value] of Object.entries(args)) {
-    if (value === undefined) continue;
-    const rule = rules[name];
-    if (rule.type === 'integer' && !(Number.isInteger(value) && value >= (rule.minimum ?? value))) {
-      return `'${name}' must be a whole number, ${rule.minimum} or more`;
-    }
-    if (rule.type === 'object' && (value === null || typeof value !== 'object' || Array.isArray(value))) {
-      return `'${name}' must be an object`;
-    }
-    if (rule.type === 'string') {
-      if (typeof value !== 'string') return `'${name}' must be text`;
-      if (rule.pattern && !new RegExp(rule.pattern).test(value)) {
-        return `'${name}' is not ${rule.pattern === EMAIL_ADDRESS ? 'an email address' : 'a token (letters, digits and hyphens)'}`;
-      }
-      if (rule.enum && !rule.enum.includes(value)) return `'${name}' must be one of: ${rule.enum.join(', ')}`;
-    }
+    const wrong = value === undefined ? null : misfit(`'${name}'`, value, rules[name]);
+    if (wrong) return wrong;
   }
   if (tool.file && !tool.upload && args.file_path !== undefined) {
     const twice = SOURCES.find((name) => Object.hasOwn(args.body, name));
@@ -492,7 +512,8 @@ function createServer({
   const asks = (tool) => asksFor(tool, level);
   // A write is offered when this environment is not read-only and, unless the installer chose
   // not to be asked for it, the user can approve the call.
-  const offered = (tool, who) => reads(tool) || (!settings.readOnly && (!asks(tool) || confirmsInForm(who) || asksByItself(who)));
+  const offered = (tool, who) => reads(tool)
+    || (!settings.readOnly && (!asks(tool) || confirmsInForm(who) || (asksByItself(who) && !tool.local)));
 
   // The form that asks the user to approve one write, the same in both eras. Claude Code shows
   // Accept and Decline under every form, so there it asks for nothing else; another client gets
@@ -527,6 +548,18 @@ function createServer({
   const approvals = new Map();
   let asked = 0;
 
+  // Says to the client how a call goes, when the call brought a token for it.
+  function progressOf(params) {
+    const meta = params._meta;
+    const progressToken = meta && (typeof meta.progressToken === 'string' || typeof meta.progressToken === 'number') ? meta.progressToken : undefined;
+    if (progressToken === undefined || typeof toClient !== 'function') return null;
+    let progress = 0;
+    return (message) => {
+      progress += 1;
+      toClient({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress, message } });
+    };
+  }
+
   // Asks the user, in a form the client shows, to approve one write. Resolves to null when the
   // user said Yes, else to the failure to answer: a decline, a dismissal, an accept without the
   // Yes, an error from the client, a cancelled call or no answer in time all send nothing.
@@ -544,13 +577,8 @@ function createServer({
     const answered = new Promise((resolve) => answers.set(id, resolve));
     toClient({ jsonrpc: '2.0', id, method: 'elicitation/create', params: formFor(tool, message, session) });
     // While the user reads the form, the client hears every so often that the call is alive.
-    const meta = params._meta;
-    const progressToken = meta && (typeof meta.progressToken === 'string' || typeof meta.progressToken === 'number') ? meta.progressToken : undefined;
-    let progress = 0;
-    const ticker = progressToken === undefined ? null : setInterval(() => {
-      progress += 1;
-      toClient({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress, message: `Waiting for the user to approve ${tool.name}` } });
-    }, progressMs);
+    const say = progressOf(params);
+    const ticker = say && setInterval(() => say(`Waiting for the user to approve ${tool.name}`), progressMs);
     if (ticker) ticker.unref();
     let timer;
     const outcome = await Promise.race([
@@ -580,20 +608,20 @@ function createServer({
     for (const [name, lapses] of spent) if (lapses < time) spent.delete(name);
     for (const [name, held] of asking) if (held.lapses < time) asking.delete(name);
   };
-  function stateFor(tool, args, file, bare) {
+  function stateFor(tool, args, digest, bare) {
     const time = now().getTime();
     forget(time);
     const name = crypto.randomBytes(24).toString('base64url');
-    asking.set(name, { tool: tool.name, args: canonical(args), digest: file && file.digest, bare, lapses: time + approvalMs });
+    asking.set(name, { tool: tool.name, args: canonical(args), digest, bare, lapses: time + approvalMs });
     return name;
   }
-  async function approvalInRetry(tool, args, file, sumUp, params, who) {
+  async function approvalInRetry(tool, args, digest, sumUp, params, who) {
     const ask = async () => {
       const message = await sumUp();
       return {
         resultType: 'input_required',
         inputRequests: { confirm: { method: 'elicitation/create', params: formFor(tool, message, who) } },
-        requestState: stateFor(tool, args, file, isClaudeCode(who)),
+        requestState: stateFor(tool, args, digest, isClaudeCode(who)),
       };
     };
     if (params.requestState === undefined) return ask();
@@ -603,7 +631,7 @@ function createServer({
     const held = typeof name === 'string' ? asking.get(name) : undefined;
     if (!held) return refused('its approval does not come from this server, or has lapsed (call the tool again for a new form)');
     if (held.tool !== tool.name || held.args !== canonical(args)) return refused('its approval was given for another call');
-    if (held.digest !== (file && file.digest)) return refused('the file changed after the user saw its form (call the tool again for a new form)');
+    if (held.digest !== digest) return refused('the file changed after the user saw its form (call the tool again for a new form)');
     const time = now().getTime();
     if (!(time <= held.lapses)) return refused(`its approval is older than ${Math.round(approvalMs / 60000)} minutes (call the tool again for a new form)`);
     const result = isObject(params.inputResponses) ? params.inputResponses.confirm : undefined;
@@ -653,7 +681,7 @@ function createServer({
   // What a write acts on, as its form names it. The user sees the token alone when ZapSign cannot
   // say in time what it is; the write itself still reads it first where a copy is kept.
   async function lookUp(target, key) {
-    const reader = TOOLS.find((candidate) => candidate.name === target.reader);
+    const reader = toolNamed(target.reader);
     let why;
     try {
       const response = await send('GET', `${settings.host}${routeOf(reader, { [pathNames(reader)[0]]: target.token })}`, key, undefined, LOOK_UP_MS);
@@ -715,43 +743,59 @@ function createServer({
   }
 
   async function callTool(params, requestId, who = session) {
-    const tool = TOOLS.find((candidate) => candidate.name === params.name);
+    const tool = toolNamed(params.name);
     if (!tool) return failure(`There is no tool '${params.name}' here.`);
     if (!offered(tool, who)) {
       if (settings.readOnly) return failure(`${tool.name} changes something at ZapSign, and this ${environment} server is read-only; only the reads are available.`);
-      const why = `${tool.name} must be approved by the user, so it is offered only to a client that can ask them: one that shows forms (MCP elicitation), as Claude Code, VS Code and Cursor do. This client did not say it can.`;
-      // A modern client is told, as the protocol has it, which capability it did not declare.
-      if (who.modern) throw new ProtocolError(-32021, why, { requiredCapabilities: { elicitation: { form: {} } } });
-      return failure(why);
+      return cannotAsk(tool.name, who);
     }
     const args = params.arguments === undefined ? {} : params.arguments;
     const wrong = problem(tool, args);
     if (wrong) return failure(`${tool.name}: ${wrong}.`);
+    if (tool.local) return localCalls[tool.name](tool, args, { params, requestId, who });
     const file = args.file_path === undefined ? undefined : fileOf(tool, args.file_path);
     if (file && file.wrong) return failure(`${tool.name}: ${file.wrong}.`);
 
     const key = keyNow();
-    if (!key) {
-      return failure(`There is no key for ${environment}. Set ${settings.variable} in this server's environment, or on macOS store it once in the Keychain with: security add-generic-password -s ${settings.keychain} -a "$USER" -w`);
-    }
-    // The user approves this very call in a form before it leaves, the copy below included. Only
-    // the name of what it acts on is read before, to say it in the form.
+    if (!key) return noKey();
+    // The user approves this very call in a form before it leaves, the copy kept before a change
+    // included. Only the name of what it acts on is read before, to say it in the form.
     if (asks(tool) && !asksByItself(who)) {
       const sumUp = async () => {
         const target = targetOf(args);
         return summaryOf(tool, args, file, target, target ? await lookUp(target, key) : null, settings, environment);
       };
-      const refused = who.modern ? await approvalInRetry(tool, args, file, sumUp, params, who) : await approval(tool, sumUp, params, requestId);
+      const refused = await approvalOf(tool, args, file && file.digest, sumUp, params, requestId, who);
       if (refused) return refused;
     }
+    const sent = await perform(tool, args, file, key);
+    if (sent.result) return sent.result;
+    return taskFor(tool, args, sent, who) || deliver(tool, args, sent.status, sent.text, sent.extra);
+  }
+  const noKey = () => failure(`There is no key for ${environment}. Set ${settings.variable} in this server's environment, or on macOS store it once in the Keychain with: security add-generic-password -s ${settings.keychain} -a "$USER" -w`);
+  // A write that must be approved, called by a client that cannot ask the user. A modern client is
+  // told, as the protocol has it, which capability it did not declare.
+  function cannotAsk(name, who) {
+    const why = `${name} must be approved by the user, so it is offered only to a client that can ask them: one that shows forms (MCP elicitation), as Claude Code, VS Code and Cursor do. This client did not say it can.`;
+    if (who.modern) throw new ProtocolError(-32021, why, { requiredCapabilities: { elicitation: { form: {} } } });
+    return failure(why);
+  }
+  const approvalOf = (tool, args, digest, sumUp, params, requestId, who) => (
+    who.modern ? approvalInRetry(tool, args, digest, sumUp, params, who) : approval(tool, sumUp, params, requestId));
 
+  // Sends one call that nothing keeps from leaving any more, the copy of what it changes first.
+  // `state` says how it went: `answered`, with ZapSign's answer still to be delivered; else with
+  // what to tell the agent (`result`): `unsent`, when nothing left, or `lost`, when it left and got
+  // no answer. `also` are fields its line of the log carries besides.
+  async function perform(tool, args, file, key, also = {}) {
     const search = new URLSearchParams();
     for (const name of Object.keys(tool.query)) {
       if (args[name] !== undefined) search.set(name, String(args[name]));
     }
     const query = search.toString();
     const url = `${settings.host}${routeOf(tool, args)}${query ? `?${query}` : ''}`;
-    // The file read above is the one that goes, so what the user approved is what is sent.
+    // The file read before the user was asked is the one that goes, so what they approved is what
+    // is sent.
     let payload = args.body;
     if (tool.upload) {
       payload = new FormData();
@@ -764,19 +808,21 @@ function createServer({
     const extra = {
       ...(reads(tool) || asks(tool) ? {} : { asked: false }),
       ...(file ? { file: { bytes: file.data.length, sha256: file.digest } } : {}),
+      ...also,
     };
 
     // A change to a document, its groups, a signer or a template waits for a copy of how it
     // stands now, kept in a line of its own before the change leaves. Kept only with the result,
     // it would be lost exactly when the log cannot be written, with the change already made.
     if (tool.backup) {
-      const reader = TOOLS.find((candidate) => candidate.name === tool.backup);
+      const unsent = (why) => ({ state: 'unsent', result: failure(`${tool.name}: ${why}, so nothing was sent.`) });
+      const reader = toolNamed(tool.backup);
       let copy;
       try {
         const response = await send('GET', `${settings.host}${routeOf(reader, args)}`, key);
         copy = { status: response.status, text: withoutKey(await response.text()) };
       } catch (error) {
-        return failure(`${tool.name}: what it would change could not be read first (${withoutKey(error.message)}), so nothing was sent.`);
+        return unsent(`what it would change could not be read first (${withoutKey(error.message)})`);
       }
       let response;
       try {
@@ -785,31 +831,28 @@ function createServer({
         response = undefined;
       }
       if (!(copy.status >= 200 && copy.status < 300) || response === undefined) {
-        return failure(`${tool.name}: what it would change could not be read first (ZapSign answered ${copy.status}${response === undefined ? ', not JSON,' : ''} to ${reader.name}), so nothing was sent.`);
+        return unsent(`what it would change could not be read first (ZapSign answered ${copy.status}${response === undefined ? ', not JSON,' : ''} to ${reader.name})`);
       }
       extra.before = { tool: reader.name, status: copy.status, response };
       const copyKept = record(tool.name, args, null, null, { ...extra, sent: false });
-      if (copyKept.id === null) {
-        return failure(`${tool.name}: the copy of what it would change could not be saved to the user's log (${copyKept.why}), so nothing was sent.`);
-      }
+      if (copyKept.id === null) return unsent(`the copy of what it would change could not be saved to the user's log (${copyKept.why})`);
     }
 
-    let status;
-    let text;
     try {
       const response = await send(tool.method, url, key, payload);
-      status = response.status;
-      text = withoutKey(await response.text());
+      return { state: 'answered', status: response.status, text: withoutKey(await response.text()), extra };
     } catch (error) {
       const why = withoutKey(error.message);
-      if (reads(tool)) return failure(`ZapSign (${environment}) could not be asked: ${why}`);
+      if (reads(tool)) return { state: 'unsent', result: failure(`ZapSign (${environment}) could not be asked: ${why}`) };
       // A write that got no answer may already have left: it is kept, so nobody sends it
       // again without looking first.
       const kept = record(tool.name, args, null, why, extra);
-      return failure(`${tool.name} got no answer from ZapSign (${environment}): ${why}. It may have reached ZapSign all the same: check with a read before sending it again.\n\n${kept.note}`);
+      return { state: 'lost', result: failure(`${tool.name} got no answer from ZapSign (${environment}): ${why}. It may have reached ZapSign all the same: check with a read before sending it again.\n\n${kept.note}`) };
     }
-    return taskFor(tool, args, status, text, extra, who) || deliver(tool, args, status, text, extra);
   }
+
+  // What the tools that are not one request do, by their name.
+  const localCalls = {};
 
   // An answer of ZapSign, kept whole for the user and filtered for the agent.
   function deliver(tool, args, status, text, extra = {}) {
@@ -843,7 +886,7 @@ function createServer({
   // for a finished task neither asks ZapSign nor writes to the log again.
   const dropped = new Set();
   const finished = new Map();
-  function taskFor(tool, args, status, text, extra, who) {
+  function taskFor(tool, args, { status, text, extra }, who) {
     if (!tool.task || !who.tasks || status < 200 || status >= 300) return null;
     let body;
     try {
@@ -865,7 +908,7 @@ function createServer({
     }
     const task = tasks.partsOf(params.taskId);
     const tool = task && TOOLS.find((candidate) => candidate.name === task.tool && candidate.task);
-    if (!tool || problem(TOOLS.find((candidate) => candidate.name === tool.task.reader), { [tool.task.idIn]: task.id })) {
+    if (!tool || problem(toolNamed(tool.task.reader), { [tool.task.idIn]: task.id })) {
       throw new ProtocolError(-32602, 'There is no such task');
     }
     return { ...task, ...tool.task };
@@ -875,7 +918,7 @@ function createServer({
     const at = now();
     if (dropped.has(task.taskId)) return tasks.told(task, 'cancelled', 'No longer followed here; ZapSign may still finish it.', at);
     if (!finished.has(task.taskId)) {
-      const reader = TOOLS.find((candidate) => candidate.name === task.reader);
+      const reader = toolNamed(task.reader);
       const args = { [task.idIn]: task.id };
       const key = keyNow();
       if (!key) return { ...tasks.told(task, 'completed', '', at), result: failure(`There is no key for ${environment} any more, so ${task.id} could not be read.`) };
@@ -916,7 +959,7 @@ function createServer({
     return thing;
   };
 
-  const listFor = (who) => TOOLS.filter((tool) => offered(tool, who)).map((tool) => definition(tool, asks(tool), asks(tool) && !confirmsInForm(who)));
+  const listFor = (who) => [...TOOLS, ...LOCAL_TOOLS].filter((tool) => offered(tool, who)).map((tool) => definition(tool, asks(tool), asks(tool) && !confirmsInForm(who)));
   // What this server speaks, for a modern client that asks before anything else (or probes to
   // learn whether this server is modern at all).
   const discover = () => ({
@@ -1040,5 +1083,5 @@ function main(argv) {
   });
 }
 
-module.exports = { createServer, keychainKey, keyFor, levelFor, logRootFor, ENVIRONMENTS, SKILLS_ROOT, TOOLS };
+module.exports = { createServer, keychainKey, keyFor, levelFor, logRootFor, ENVIRONMENTS, LOCAL_TOOLS, SKILLS_ROOT, TOOLS };
 if (require.main === module) main(process.argv);
