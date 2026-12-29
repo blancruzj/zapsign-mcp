@@ -2530,6 +2530,41 @@ test('a secret is not shown, and the form says when it is not the same in all', 
   assert.doesNotMatch(message, /hush/);
 });
 
+test('two fields that would read the same in the form are refused before anything is asked', async () => {
+  const folder = path.dirname(fileAt('nda-0.pdf'));
+  const secret = ['secret-1.pdf', 'secret-2.pdf'].map((name) => { const file = path.join(folder, name); fs.writeFileSync(file, PDF); return file; });
+  const template = many(1)[0];
+  for (const [name, calls, field] of [
+    // What goes is the file of the call, not the one its body names.
+    ['create_document', secret.map((file_path, i) => ({ file_path, body: { name: `NDA ${i}`, file_path: 'nda-0.pdf', 'in the folder': '/tmp/ndas' } })), 'file_path'],
+    ['create_document', secret.map((file_path, i) => ({ file_path, body: { name: `NDA ${i}`, 'in the folder': '/tmp/ndas' } })), 'in the folder'],
+    ['create_document_from_template', ['Ana', 'Luis'].map((signer_name) => ({ body: { template_id: template, signer_name, 'data {{AMOUNT}}': '1,000', data: [{ de: '{{AMOUNT}}', para: '900,000' }] } })), 'data {{AMOUNT}}'],
+    ['create_document_from_template', ['Ana', 'Luis'].map((signer_name) => ({ body: { template_id: template, signer_name, data: [{ de: '{{AMOUNT}}', para: '1,000' }, { de: '{{AMOUNT}}\u200b', para: '900,000' }] } })), 'data {{AMOUNT}}'],
+    ['add_signer', ['Ana', 'Luis'].map((person_) => ({ doc_token: template, body: { name: person_, Document: 'Another one' } })), 'Document'],
+    ['update_document', docs(2).map((args) => ({ ...args, body: { 'its status': 'signed', name: 'NDA' } })), 'its status'],
+    ['update_document', docs(2).map((args) => ({ ...args, body: { doc_token: 'another-token', 'body.doc_token': args.doc_token } })), 'body.doc_token'],
+    ['create_webhook', HOOKS.map(({ body }) => ({ body: { ...body, 'config.url': 'https://good.example.com', config: { url: 'https://bad.example.com' } } })), 'config.url'],
+    // Also when each is in a call of its own, or they differ only where the form cuts a name or cannot show it.
+    ['create_webhook', [{ body: { ...HOOKS[0].body, config: { url: 'a' } } }, { body: { ...HOOKS[1].body, 'config.url': 'b' } }], 'config.url'],
+    ['create_webhook', HOOKS.map(({ body }) => ({ body: { ...body, [`${'x'.repeat(50)}1`]: 'a', [`${'x'.repeat(50)}2`]: 'b' } })), `${'x'.repeat(39)}…`],
+    ['create_webhook', HOOKS.map(({ body }) => ({ body: { ...body, 'url\u200b': 'https://good.example.com' } })), 'url'],
+  ]) {
+    const { server, asked, out } = modernServer({ fetch: repeatFetch([], refuse) });
+    const r = await modernTool(server, 'repeat_write', again(name, calls));
+    assert.equal(r.result.isError, true, field);
+    assert.ok(said(r).includes(`two different fields would read as '${field}' in the form`), said(r));
+    assert.match(said(r), /Nothing was sent\./);
+    assert.deepEqual([changes(asked), out], [[], []]);
+  }
+});
+
+test('the name of a field cannot pass for another field with its value', async () => {
+  const { server } = modernServer();
+  const calls = HOOKS.map(({ body }) => ({ body: { ...body, 'url "https://good.example.com", note': 'x' } }));
+  const { message } = confirmOf(await modernTool(server, 'repeat_write', again('create_webhook', calls))).params;
+  assert.match(message.replace(/\n/g, ' '), /In all: url "https:\/\/hooks\.example\.com\/zapsign", "url \\"https:\/\/good\.example\.com\\", note" "x"/);
+});
+
 test('calls that do not fit whole in the form are not asked for: the answer says how many do', async () => {
   const seen = [];
   const { server, out } = modernServer({ fetch: repeatFetch(seen, refuse) });

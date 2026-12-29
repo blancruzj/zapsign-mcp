@@ -558,34 +558,34 @@ const ends = (place, first, last) => {
   return JSON.stringify(letters.length > first + last + 1 ? `${letters.slice(0, first).join('')}…${letters.slice(-last).join('')}` : letters.join(''));
 };
 
+// Signers who bring nothing but who they are, and the variables of a template, each once.
+const onlyPeople = (value) => Array.isArray(value) && value.length > 0 && value.every((one) => isObject(one) && Object.keys(one).every((name) => PERSON.includes(name)));
+const onlyVariables = (value) => Array.isArray(value) && value.length > 0
+  && value.every((one) => isObject(one) && Object.keys(one).sort().join() === 'de,para' && typeof one.de === 'string');
+
 // One call of several as their form tells it (../lib/repeat.js): what it acts on, by the name and
-// the status that `found` has for it, and every field.
+// the status that `found` has for it, and every field, each with its place in the call (`at`).
 function callIn(args, file, target, found) {
   const { body, file_path: givenPath, ...others } = args;
-  const rest = { ...others };
+  const aboutTarget = (name, value) => target && name === target.name && value === target.token;
+  const parts = Object.entries(others).filter(([name, value]) => !aboutTarget(name, value)).flatMap(([name, value]) => partsOf({ [name]: value }));
   for (const [name, value] of Object.entries(isObject(body) ? body : {})) {
-    if (target && name === target.name && value === target.token) continue;
-    rest[Object.hasOwn(others, name) ? `body.${name}` : name] = value;
+    if (aboutTarget(name, value)) continue;
+    const at = ['body', name];
+    // The signers read as people do, not as JSON, and the variables one by one, so that what is the
+    // same in all is told once.
+    if (name === 'signers' && onlyPeople(value)) parts.push({ name, at, text: value.map(person).join(' + '), same: canonical(value) });
+    else if (name === 'data' && onlyVariables(value)) parts.push(...value.flatMap(({ de, para }, i) => partsOf({ [`data ${de}`]: para }, '', [...at, value.slice(0, i).filter((one) => one.de === de).length])));
+    else parts.push(...partsOf({ [name]: value }, Object.hasOwn(others, name) ? 'body.' : '', ['body']));
   }
-  if (target && rest[target.name] === target.token) delete rest[target.name];
-  // Signers who bring nothing but who they are read as people do, not as JSON.
-  const people = rest.signers;
-  const plainPeople = Array.isArray(people) && people.length > 0 && people.every((one) => isObject(one) && Object.keys(one).every((name) => PERSON.includes(name)));
-  if (plainPeople) delete rest.signers;
-  // And the variables of a template one by one, so that what is the same in all is told once.
-  const filled = Array.isArray(rest.data) && rest.data.every((one) => isObject(one) && Object.keys(one).sort().join() === 'de,para' && typeof one.de === 'string')
-    && new Set(rest.data.map(({ de }) => de)).size === rest.data.length ? rest.data : [];
-  if (filled.length > 0) delete rest.data;
   return {
     ...(target ? { called: target.called, about: found.name ?? `${target.token} (name not read)`, id: target.token } : {}),
     parts: [
-      ...(target && found.status !== '' ? [{ name: 'its status', text: found.status ?? 'not read', same: found.status ?? '' }] : []),
-      ...partsOf(rest),
-      ...partsOf(Object.fromEntries(filled.map(({ de, para }) => [`data ${de}`, para]))),
-      ...(plainPeople ? [{ name: 'signers', text: people.map(person).join(' + '), same: canonical(people) }] : []),
+      ...(target && found.status !== '' ? [{ name: 'its status', at: ['found', 'status'], text: found.status ?? 'not read', same: found.status ?? '' }] : []),
+      ...parts,
       ...(file ? [
-        { name: 'file_path', text: `${quoted(path.basename(givenPath), 60)} (${FILE_KINDS[file.kind].called}, ${bytes(file.data.length)})`, same: `${givenPath} ${file.digest}` },
-        { name: 'in the folder', text: JSON.stringify(plain(path.dirname(givenPath))), brief: ends(path.dirname(givenPath), 15, 34), same: path.dirname(givenPath) },
+        { name: 'file_path', at: ['file_path'], text: `${quoted(path.basename(givenPath), 60)} (${FILE_KINDS[file.kind].called}, ${bytes(file.data.length)})`, same: `${givenPath} ${file.digest}` },
+        { name: 'in the folder', at: ['file_path', 'folder'], text: JSON.stringify(plain(path.dirname(givenPath))), brief: ends(path.dirname(givenPath), 15, 34), same: path.dirname(givenPath) },
       ] : []),
     ],
   };
@@ -1108,8 +1108,9 @@ function createServer({
           repeated.destructive ? 'DESTRUCTIVE.' : '', repeated.billed ? 'Billed.' : '', repeated.notifies || asksToTell(calls) ? 'Messages people.' : '',
         ].filter(Boolean);
         const head = (many) => [`Send ${many} × ${repeated.name} to ZapSign ${settings.live ? 'PRODUCTION' : environment}?`, ...means];
-        const { message, fits, alike } = formOfMany(head, calls.map((one, i) => callIn(one, files[i], targets[i], found[i])));
+        const { message, fits, alike, twice } = formOfMany(head, calls.map((one, i) => callIn(one, files[i], targets[i], found[i])));
         if (message) return message;
+        if (twice) return { wrong: wrongly(`two different fields would read as '${twice}' in the form, so the user could not tell which one is sent: take out the one that ${repeated.name} does not take, or send each call on its own`) };
         if (alike) return { wrong: wrongly(`calls ${alike[0] + 1} and ${alike[1] + 1} would read the same in the form, so the user could not tell them apart: send one of them on its own`) };
         return { wrong: wrongly(fits > 1
           ? `the user must see every call whole in one form, and only the first ${fits} fit: send them in lots of about that many`
