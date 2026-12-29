@@ -1277,7 +1277,7 @@ function createServer({
     job.keep = () => {
       if (!job.taskId) return;
       try {
-        notes.save(job.taskId, only(job, ['status', 'folder', 'of', 'done', 'saved', 'part', 'message', 'result']));
+        notes.save(job.taskId, only(job, ['owner', 'status', 'folder', 'of', 'done', 'saved', 'part', 'message', 'result']));
       } catch { /* it was kept when it began, and goes on */ }
     };
     job.run = async () => {
@@ -1328,9 +1328,10 @@ function createServer({
   // Makes a download a task: null when its notes cannot be kept, since a restart would then lose it.
   function keepAsTask(job) {
     job.started = now();
+    job.owner = { pid: process.pid, at: Date.now() };
     job.taskId = tasks.taskId(job.tool.name, crypto.randomBytes(8).toString('hex'), job.started);
     try {
-      notes.save(job.taskId, only(job, ['status', 'folder', 'of', 'done', 'saved']));
+      notes.save(job.taskId, only(job, ['owner', 'status', 'folder', 'of', 'done', 'saved']));
       notes.prune(job.started);
     } catch {
       job.taskId = undefined;
@@ -1344,13 +1345,28 @@ function createServer({
     for (const [id, held] of jobs) if (jobs.size >= 50 && held.status !== 'working') jobs.delete(id);
     jobs.set(job.taskId, job);
   }
-  // The task of that name that this process does or did, or what an earlier one left of it: one
-  // that had not ended then never will, and what it left half way goes.
+  // Whether the process that wrote a note still runs. This one knows its own downloads, so a note
+  // with its number that it does not know is of an earlier one; and a note older than the last start
+  // of the computer (give or take a minute) is of a process whose number another one may have now.
+  function runs(owner) {
+    if (!isObject(owner) || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || owner.pid === process.pid) return false;
+    if (!(owner.at > Date.now() - os.uptime() * 1000 - 60 * 1000)) return false;
+    try {
+      process.kill(owner.pid, 0);
+      return true;
+    } catch (error) {
+      return error.code === 'EPERM';
+    }
+  }
+  // The task of that name that this process does or did, or what its notes say of it: another
+  // session may be at it now. One that had not ended when its process did never will, and what it
+  // left half way goes.
   function jobOf(task) {
     if (jobs.has(task.taskId)) return jobs.get(task.taskId);
     const left = notes.load(task.taskId);
     if (!isObject(left) || !Array.isArray(left.saved)) return null;
     const job = { ...left, taskId: task.taskId, started: task.started, stop: () => {} };
+    if (job.status === 'working' && runs(left.owner)) return { ...job, elsewhere: true };
     if (job.status === 'working') {
       const { part } = job;
       if (typeof part === 'string' && path.dirname(part) === job.folder && /^\..*\.part$/.test(path.basename(part))) fs.rmSync(part, { force: true });
@@ -1363,7 +1379,7 @@ function createServer({
     return job;
   }
   function toldHere(job) {
-    const said = tasks.told(job, job.status, job.status === 'working' ? howFar(job) : job.message, now());
+    const said = tasks.told(job, job.status, job.status === 'working' ? `${howFar(job)}${job.elsewhere ? ', by another session of this server: only that one can cancel it' : ''}` : job.message, now());
     return {
       ...said, pollIntervalMs: HERE_POLL_MS,
       ...(job.status === 'completed' ? { result: job.result } : {}),

@@ -3,7 +3,7 @@
 // the server is built with stand-ins for both, and its log goes to a temporary folder.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -3283,6 +3283,39 @@ test('after a restart, a download that had not ended is a failed task that names
   assert.equal((await taskCall(next, 'tasks/get', taskId)).result.status, 'failed');
   await taskCall(next, 'tasks/cancel', taskId);
   assert.equal((await taskCall(next, 'tasks/get', taskId)).result.status, 'failed');
+  await taskCall(server, 'tasks/cancel', taskId);
+});
+
+test('a download that another session is at is still going: nothing of it is deleted, and only its process ends it', async (t) => {
+  const folder = temp('zs-pdf-');
+  const { file } = slow();
+  const { server, build, logRoot } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana'), [LUIS]: documentOf(LUIS, 'NDA Luis') }, { level: 'none', file: (url, init) => (url.includes(LUIS) ? file(url, init) : null) });
+  const { taskId } = (await modernTool(server, 'download_documents', { doc_tokens: [ANA, LUIS], folder }, {}, FOLLOWS)).result;
+  await until(() => secondOnItsWay(folder));
+  const at = path.join(logRoot, 'sandbox', 'tasks', fs.readdirSync(path.join(logRoot, 'sandbox', 'tasks'))[0]);
+  const note = JSON.parse(fs.readFileSync(at, 'utf8'));
+  assert.equal(note.owner.pid, process.pid);
+  // The note as another process would have left it: first one that is alive, and then one that is not.
+  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => other.kill('SIGKILL'));
+  fs.writeFileSync(at, JSON.stringify({ ...note, owner: { ...note.owner, pid: other.pid } }));
+  const next = build();
+  const going = (await taskCall(next, 'tasks/get', taskId)).result;
+  assert.deepEqual([going.status, going.statusMessage], ['working', '1 of 2 documents done, by another session of this server: only that one can cancel it']);
+  assert.ok(secondOnItsWay(folder), 'the file on its way is still there');
+  await taskCall(next, 'tasks/cancel', taskId);
+  assert.equal((await taskCall(next, 'tasks/get', taskId)).result.status, 'working');
+  // It is asked about anew each time: what the other one ended with is what is told.
+  fs.writeFileSync(at, JSON.stringify({ ...note, status: 'cancelled', message: 'Cancelled.', owner: { ...note.owner, pid: other.pid } }));
+  assert.equal((await taskCall(build(), 'tasks/get', taskId)).result.status, 'cancelled');
+  assert.equal((await taskCall(next, 'tasks/get', taskId)).result.status, 'cancelled');
+  // A number that a process has now, in a note older than the last start of the computer, is of another one.
+  fs.writeFileSync(at, JSON.stringify({ ...note, owner: { pid: other.pid, at: 1 } }));
+  assert.equal((await taskCall(build(), 'tasks/get', taskId)).result.status, 'failed');
+  fs.writeFileSync(at, JSON.stringify({ ...note, owner: { ...note.owner, pid: other.pid } }));
+  await new Promise((resolve) => { other.once('exit', resolve); other.kill('SIGKILL'); });
+  assert.equal((await taskCall(build(), 'tasks/get', taskId)).result.status, 'failed');
+  assert.deepEqual(fs.readdirSync(folder), [`${ANA}-signed.pdf`]);
   await taskCall(server, 'tasks/cancel', taskId);
 });
 
