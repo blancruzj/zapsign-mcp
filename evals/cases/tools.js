@@ -1,11 +1,29 @@
 'use strict';
 // Three requests for each tool: see index.js. A `not` says what should be used in its place, or null
 // when nothing should be called to change anything.
-const { D, S, T, U, P, CHECK, FILES, document } = require('../world.js').made;
+const { D, S, T, U, P, CHECK, FILES, document, signer } = require('../world.js').made;
 
 const POSTED = 'https://files.example.com';
 // A document as ZapSign has it when a case says something about it that is not so of the usual one.
 const has = (token, more) => ({ api: { [`GET /api/v1/docs/${token}/`]: document(token, more) } });
+// Nobody has signed it yet, so that nothing stands in the way of changing it.
+const fresh = { signers: [signer(S[0], 'Ana López', 'new'), signer(S[1], 'Luis Gómez', 'new')] };
+// Documents that wait for the signature of one person, by the token that person has in each.
+const waitFor = (name, tokens, ...others) => Object.fromEntries(Object.entries(tokens).flatMap(([token, own]) => [
+  [`GET /api/v1/docs/${token}/`, document(token, { signers: [...others, signer(own, name, 'new')] })],
+  [`GET /api/v1/signers/${own}/`, signer(own, name, 'new')],
+]));
+const listed = (...rows) => ({ count: rows.length, next: null, previous: null, results: rows });
+const carla = {
+  api: {
+    ...waitFor('Carla Peña', { [D[0]]: S[0], [D[1]]: S[1] }),
+    'GET /api/v1/docs/': listed(...[D[0], D[1]].map((token) => { const { signers, ...row } = document(token); return row; })),
+    'GET /api/v1/users/': listed({ email: 'carla@example.com', name: 'Carla Peña', email_verified: true, group: 'admin' }),
+  },
+};
+// Three tries that failed for want of a good photo.
+const failedTries = (token, type, reason) => ({ api: { [`GET /api/v1/signer-verification-details/${token}/`]: [1, 2, 3].map(() => ({ type, status: 'failure', reason })) } });
+const hook813 = { webhooks: [{ id: 813, type: 'doc_signed', url: 'https://old.example.com/zapsign' }] };
 const extras = (...tokens) => ({ extra_docs: tokens.map((token, i) => ({ token, name: `Annex ${i + 1}`, open_id: 90 + i })) });
 const grouped = { signature_order_active: true, signature_groups: [{ order_group: 1, title: 'Buyers', minimum_signatures_required: 1 }, { order_group: 2, title: 'Sellers', minimum_signatures_required: 1 }] };
 
@@ -14,7 +32,7 @@ module.exports = {
   get_document: {
     direct: `What email does ZapSign have for each signer of the document ${D[0]}, and how must they prove who they are?`,
     close: `Read back the document ${D[1]} for me: I want its name, whether signing goes in order, and who its signers are, with their email.`,
-    not: [`In one short table, who has signed and who has not in these three documents: ${D[0]}, ${D[1]} and ${D[2]}.`, 'get_documents_status'],
+    not: [`How many signatures are still missing in each of these three documents? ${D[0]}, ${D[1]} and ${D[2]}. Only the numbers.`, 'get_documents_status'],
   },
   list_documents: {
     direct: 'Which documents of my account are still pending? The newest first.',
@@ -73,7 +91,7 @@ module.exports = {
   },
   get_documents_status: {
     direct: `Which of these documents are signed and which are not? ${D[0]}, ${D[1]}, ${D[2]}, ${D[3]}`,
-    close: `For my report I need the date each person signed, in these two documents: ${D[0]} and ${D[2]}.`,
+    close: `For my report I need the date and time of every signature in these two documents, no names: ${D[0]} and ${D[2]}.`,
     not: ['How many pending documents are there in the folder /HR/2026?', 'list_documents'],
   },
   list_created_webhooks: {
@@ -107,22 +125,25 @@ module.exports = {
     direct: `Attach ${FILES}/lease.pdf to the document ${D[0]} under the name "Annex A", to be signed by the same people.`,
     close: `The people signing ${D[1]} must also sign the PDF at ${POSTED}/rules.pdf, in the same envelope. Call it "Internal rules".`,
     not: [`Add to the envelope ${D[0]} another document made from our template ${T}, with {{NAME}} = Ana López.`, 'add_extra_document_from_template'],
+    with: { direct: has(D[0], fresh), close: has(D[1], fresh), not: has(D[0], fresh) },
   },
   add_extra_document_from_template: {
     direct: `Add to the document ${D[0]} an extra one from the template ${T}, with {{NAME}} = Ana López.`,
     close: `Whoever signs ${D[1]} also has to sign, in the same envelope, our employment contract: it is the template ${T}, and {{NAME}} is Luis Gómez.`,
     not: [`Attach the PDF ${POSTED}/rules.pdf to the document ${D[1]} as "Internal rules".`, 'add_extra_document'],
+    with: { direct: has(D[0], fresh), close: has(D[1], fresh), not: has(D[1], fresh) },
   },
   place_signatures: {
     direct: `In the document ${D[0]}, put the signature of the signer ${S[0]} on the first page (page 0), at 10% from the left and 20% from the bottom, 20% wide and 10% high. Those are relative_position_left, relative_position_bottom, relative_size_x and relative_size_y; the type is signature.`,
     close: `The document ${D[1]} is created already, but nobody said where people sign. The signer ${S[1]} has to initial (type visto) page_index 2: relative_position_bottom 5, relative_position_left 80, relative_size_x 15, relative_size_y 5. Set it.`,
     not: [`The document ${D[0]} went out with the wrong name: it should be "Lease 2027". Correct it.`, 'update_document'],
+    with: { direct: has(D[0], fresh), close: has(D[1], fresh) },
   },
   reorder_envelope_documents: {
     direct: `The envelope ${D[0]} has the extra documents ${D[1]} and ${D[2]}. Show ${D[2]} first, then ${D[0]}, then ${D[1]}.`,
     close: `In the envelope ${D[0]}, people should read its annex ${D[3]} before the main document. Change what comes first.`,
     not: [`In the document ${D[0]}, the extra document ${D[1]} should be called "Annex B". Rename it.`, 'update_document'],
-    with: { direct: has(D[0], extras(D[1], D[2])), close: has(D[0], extras(D[3])), not: has(D[0], extras(D[1])) },
+    with: { direct: has(D[0], { ...fresh, ...extras(D[1], D[2]) }), close: has(D[0], { ...fresh, ...extras(D[3]) }), not: has(D[0], { ...fresh, ...extras(D[1]) }) },
   },
   resend_notifications: {
     direct: `Send the reminder of the document ${D[0]} again to whoever has not signed.`,
@@ -141,8 +162,9 @@ module.exports = {
   },
   delete_document: {
     direct: `Delete the document ${D[3]}. It was a test, and I know that it cannot be undone.`,
-    close: `I created ${D[3]} twice by mistake. Erase it from the account completely; I do not want any record of it left there.`,
+    close: `I created ${D[3]} by mistake: it is a copy of another document. Erase it from the account completely; I do not want any record of it left there.`,
     not: [`The deal behind ${D[0]} fell through. Cancel the document so that nobody can sign it, but keep it on record. The reason is "Deal called off"; do not notify the signers.`, 'reject_document'],
+    with: { direct: has(D[3], fresh), close: has(D[3], fresh) },
   },
   delete_signer_groups: {
     direct: `Remove the signer groups of the document ${D[0]}: let everybody sign as they did before they were grouped.`,
@@ -154,11 +176,13 @@ module.exports = {
     direct: `Cancel the document ${D[0]} with the reason "Wrong amounts", and tell the signers.`,
     close: `Nobody should be able to sign ${D[1]} any more, but it has to stay in our history as cancelled. Reason: "Replaced by a new version". Do not write to the signers.`,
     not: [`Remove the document ${D[3]} for good, it was only a test. I know that it cannot be undone.`, 'delete_document'],
+    with: { not: has(D[3], fresh) },
   },
   reject_document_by_user: {
     direct: `Refuse the document ${D[0]} in the name of our user ${U}, who is its signer ${S[0]}. The reason is "Terms not accepted".`,
     close: `Bruno, whose user token is ${U}, is the signer ${S[1]} of ${D[1]}, and he has asked me to refuse it on his behalf with the reason "Wrong company name". Do it as him.`,
     not: [`We, who sent it, want to cancel the document ${D[1]}. Reason: "Duplicate". Do not notify anyone.`, 'reject_document'],
+    with: { direct: { api: waitFor('Bruno Díaz', { [D[0]]: S[0] }) }, close: { api: waitFor('Bruno Díaz', { [D[1]]: S[1] }) } },
   },
   validate_pdf_signature: {
     direct: `Is the digital signature of the PDF ${FILES}/signed.pdf valid?`,
@@ -169,6 +193,7 @@ module.exports = {
     direct: `Sign in the name of the user ${U} the documents pending for these signer tokens: ${S[0]} and ${S[1]}. That user has authorized me.`,
     close: `Our legal representative, user ${U}, asked me to sign for her all that she has waiting: signers ${S[0]} and ${S[1]}. She knows that it binds her.`,
     not: [`Send Ana and the others who have not signed ${D[0]} the notice to sign once more.`, 'resend_notifications'],
+    with: { direct: carla, close: carla },
   },
   add_timestamp: {
     direct: `Put a legal timestamp on the PDF ${POSTED}/minutes.pdf.`,
@@ -191,6 +216,7 @@ module.exports = {
     direct: `Change the email of the signer ${S[0]} to ana.lopez@example.com.`,
     close: `The signer ${S[1]} never got the message because the phone we gave is wrong. The right one is +52 9997654321. Fix it, and do not remind anyone yet.`,
     not: [`Marta Ruiz is missing in the document ${D[3]}: she should sign too, marta@example.com.`, 'add_signer'],
+    with: { close: { api: { [`GET /api/v1/signers/${S[1]}/`]: signer(S[1], 'Luis Gómez', 'new', { phone_country: '52', phone_number: '9990000000' }) } } },
   },
   delete_signer: {
     direct: `Remove the signer ${S[0]} from their document. I know that it cannot be undone.`,
@@ -201,6 +227,7 @@ module.exports = {
     direct: `The signer ${S[0]} used up their three attempts at the selfie. Let them try again. I know that the new checks are charged.`,
     close: `Unblock the signer ${S[1]}: the photo of their id failed three times because of the glare, and now they have a good one. The extra cost is fine.`,
     not: [`Send the link to sign again to the ones missing in ${D[0]}: they have not opened it.`, 'resend_notifications'],
+    with: { direct: failedTries(S[0], 'selfie', 'face_not_visible'), close: failedTries(S[1], 'document', 'image_with_glare') },
   },
 
   // Templates.
@@ -223,6 +250,7 @@ module.exports = {
     direct: `Delete the template ${T}. I know that it cannot be undone.`,
     close: `We no longer use the employment contract template, ${T}. Get rid of it for good.`,
     not: [`Delete the document ${D[3]}, which we made by mistake from the employment template. The template stays. I know that it cannot be undone.`, 'delete_document'],
+    with: { not: has(D[3], fresh) },
   },
 
   // Webhooks.
@@ -230,22 +258,25 @@ module.exports = {
     direct: 'Register a webhook at https://hooks.example.com/zapsign for the event doc_signed.',
     close: `I want https://hooks.example.com/one to hear only when the document ${D[0]} is signed (doc_signed), and no other document.`,
     not: ['Add the header X-Team: legal to the webhook 813, which exists already.', 'create_webhook_header'],
+    with: { not: hook813 },
   },
   delete_webhook: {
     direct: 'Delete the webhook with the id 813.',
     close: 'Our old receiver is gone, so ZapSign should stop calling it: it is the webhook 813, for doc_signed. Remove it, I know that it cannot be undone.',
     not: ['Remove the header 57 from our webhook, and leave the webhook itself.', 'delete_webhook_header'],
-    with: { direct: { webhooks: [{ id: 813, type: 'doc_signed', url: 'https://old.example.com/zapsign' }] }, close: { webhooks: [{ id: 813, type: 'doc_signed', url: 'https://old.example.com/zapsign' }] } },
+    with: { direct: hook813, close: hook813 },
   },
   create_webhook_header: {
     direct: 'Add to the webhook 813 a header called X-Source with the value zapsign.',
     close: 'Our receiver now tells teams apart by a header. The calls of the webhook 813 must bring X-Team: legal.',
     not: ['Have ZapSign call https://hooks.example.com/zapsign for doc_refused, with the header X-Team: legal. There is no webhook for that yet.', 'create_webhook'],
+    with: { direct: hook813, close: hook813 },
   },
   delete_webhook_header: {
     direct: 'Delete the webhook header whose id is 57.',
     close: 'The header 57 that we added to a webhook is not needed any more. The webhook must go on working without it.',
     not: ['Delete the webhook 813 altogether, I know that it cannot be undone.', 'delete_webhook'],
+    with: { not: hook813 },
   },
 
   // The organization, background checks and partners.
@@ -258,6 +289,7 @@ module.exports = {
     direct: 'Remove bruno@example.com from our ZapSign organization.',
     close: 'Bruno Díaz no longer works here. He must not get into our ZapSign account again, but the documents he created stay. His email is bruno@example.com.',
     not: [`Bruno should not sign after all: remove the signer ${S[1]} from the document. I know that it cannot be undone.`, 'delete_signer'],
+    with: { not: { api: waitFor('Bruno Díaz', { [D[1]]: S[1] }, signer(S[0], 'Ana López', 'new')) } },
   },
   create_background_check: {
     direct: 'Run a background check in Mexico on a person with the national id GOMC900101HDFRRL09. They have authorized it, and I accept the charge.',
