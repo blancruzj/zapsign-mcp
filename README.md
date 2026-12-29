@@ -3,19 +3,24 @@
 An [MCP](https://modelcontextprotocol.io) server for the [ZapSign](https://zapsign.com.br) API, built for
 working with an AI agent without handing it your signers' personal data:
 
-- **48 tools**: every request of ZapSign's public Postman collection plus the ones its documentation adds
-  (documents, signers, templates, webhooks, users, plan, background checks, partner accounts).
+- **52 tools**: every request of ZapSign's public Postman collection plus the ones its documentation adds
+  (documents, signers, templates, webhooks, users, plan, background checks, partner accounts), and four of its
+  own: the state of many documents at once, the webhooks created here, several writes with one approval, and
+  the PDFs brought to a folder.
 - **Reads run freely, writes ask first, in four lines.** Before each write the server shows you a short form
   in Claude Code, VS Code, Cursor or any client with MCP forms (elicitation), and sends nothing to ZapSign
-  unless you accept. [Three levels](#how-much-it-asks) say how much it asks.
+  unless you accept. [Three levels](#how-much-it-asks) say how much it asks. Up to 20 calls of the same write go
+  in one form that shows every one of them.
 - **Skills included.** The server brings its own instructions for whole jobs (sending a document for
-  signature, chasing pending signatures, creating from a template), which Claude Code and other clients load
-  when the task calls for them. See [Skills](#skills).
-- **Long work in the background.** A background check becomes an MCP task: you keep working and the agent
-  gets the result when ZapSign finishes.
+  signature, chasing pending ones, finding out why one failed, checking the signed PDF, managing webhooks), which
+  Claude Code and other clients load when the task calls for them. See [Skills](#skills).
+- **Long work in the background.** A background check or a download of PDFs becomes an MCP task: you keep
+  working and the agent gets the result when it ends.
+- **The signed PDFs, when you say so.** The links of the files stay hidden; `download_documents` brings the PDFs to a
+  folder of yours, after a form that says the agent will be able to read them whole.
 - **Documents by their path.** The agent says where the PDF or DOCX is and the server sends it, so the file
   never goes through the model.
-- **Two environments, the same tools.** `zapsign-sandbox` and `zapsign-prod` each have all 48. The form of a
+- **Two environments, the same tools.** `zapsign-sandbox` and `zapsign-prod` each have all 52. The form of a
   write in production says PRODUCTION.
 - **A copy before each change.** Before a write changes or deletes a document, its signer groups, a signer
   or a template, the server reads it as it stands and keeps that copy in your log. If the copy cannot be
@@ -74,7 +79,7 @@ Pick one:
   `zapsign-mcp.js` can run from a Bash command; such a command stays in the sandbox of step 3, which keeps
   shell commands away from ZapSign's API (see [Limits](#limits)).
 - **From npm.** Nothing to download by hand: Claude Code starts the server with
-  `npx -y zapsign-mcp@1.2.0 <environment>`, which fetches that exact version the first time and reuses it
+  `npx -y zapsign-mcp@1.3.0 <environment>`, which fetches that exact version the first time and reuses it
   after that. The version is pinned on purpose: a new release runs only when you change the number.
   Every version on [npm](https://www.npmjs.com/package/zapsign-mcp) from 1.0.1 on is built from this
   repository by GitHub Actions and goes live only after its maintainer approves it with 2FA.
@@ -96,7 +101,7 @@ Pick one:
   ```
 
   Then, in the commands below, use `node ~/zapsign-mcp/bin/zapsign-mcp.js sandbox` in place of
-  `npx -y zapsign-mcp@1.2.0 sandbox`.
+  `npx -y zapsign-mcp@1.3.0 sandbox`.
 
 ## Setup
 
@@ -120,11 +125,11 @@ these names):
 
 ```sh
 # With the token in the Keychain (macOS)
-claude mcp add --scope user zapsign-sandbox -- npx -y zapsign-mcp@1.2.0 sandbox
-claude mcp add --scope user zapsign-prod -- npx -y zapsign-mcp@1.2.0 prod
+claude mcp add --scope user zapsign-sandbox -- npx -y zapsign-mcp@1.3.0 sandbox
+claude mcp add --scope user zapsign-prod -- npx -y zapsign-mcp@1.3.0 prod
 
 # With the token in a variable (any system). Claude Code keeps it in ~/.claude.json.
-claude mcp add --scope user zapsign-sandbox -e ZAPSIGN_SANDBOX_TOKEN=your-token -- npx -y zapsign-mcp@1.2.0 sandbox
+claude mcp add --scope user zapsign-sandbox -e ZAPSIGN_SANDBOX_TOKEN=your-token -- npx -y zapsign-mcp@1.3.0 sandbox
 ```
 
 The skills need Claude Code 2.1.331 or newer, and tasks 2.1.304. An older version works with the tools
@@ -162,11 +167,11 @@ Each environment has a variable that says which writes ask you first:
 | Value | What asks |
 | --- | --- |
 | `all` (the default) | Every write |
-| `destructive` | Only the 11 that delete, cancel, block or sign for someone |
+| `destructive` | Only the 11 that delete, cancel, block or sign for someone, and `download_documents`, which shows the agent what the filter hides |
 | `none` | Nothing |
 
 ```sh
-claude mcp add --scope user zapsign-sandbox -e ZAPSIGN_SANDBOX_APPROVAL=destructive -- npx -y zapsign-mcp@1.2.0 sandbox
+claude mcp add --scope user zapsign-sandbox -e ZAPSIGN_SANDBOX_APPROVAL=destructive -- npx -y zapsign-mcp@1.3.0 sandbox
 ```
 
 The variables are `ZAPSIGN_SANDBOX_APPROVAL` and `ZAPSIGN_PROD_APPROVAL`; each server reads only its own, once,
@@ -196,6 +201,10 @@ see them, such as `/zapsign-sandbox:send-for-signature`, or ask for the job and 
 | `send-for-signature` | Sending a PDF, a DOCX or a text to be signed: who signs, how they prove who they are, in what order and where on the page |
 | `follow-up-signatures` | Finding what is still pending, who is missing and why, and reminding, extending or fixing it |
 | `create-from-template` | Filling a template's variables, for one person or a list |
+| `investigate-signature` | Why one document or signer is stuck or failed, and what the reason of a failed identity check means |
+| `check-signed-pdf` | Whether every signature is in the PDF itself, and in its place |
+| `manage-webhooks` | Registering the events of an environment, moving them to another address and retiring the old ones |
+| `recover-missed-webhooks` | Documents signed at ZapSign that the system receiving its webhooks still shows as pending |
 
 They are the files of [`skills/`](skills), the same for every user and environment. They only tell the agent how
 to use the tools: every write they lead to still asks as above. Before Claude loads one by itself it may ask
@@ -221,6 +230,8 @@ Reads (run freely):
 | `get_partner_plans_csv` | `GET /api/v1/info-plan/partners-csv/` |
 | `get_background_check` | `GET /api/v1/checks/{check_id}/` |
 | `get_background_check_details` | `GET /api/v1/checks/{check_id}/details/` |
+| `get_documents_status` | `GET /api/v1/docs/{doc_token}/` for each of up to 50 documents, 5 at a time: only their states |
+| `list_created_webhooks` | None: it reads the registry of the webhooks created with this server |
 
 Writes (in both environments, and each call asks first unless you [chose otherwise](#how-much-it-asks)):
 
@@ -262,6 +273,8 @@ Writes (in both environments, and each call asks first unless you [chose otherwi
 | `create_background_check` | `POST /api/v1/checks/` |
 | `create_partner_account` | `POST /api/v1/partner/company/` |
 | `update_partner_payment_status` | `POST /api/v1/partner/update-payment-status/` |
+| `repeat_write` | The request of one of the writes above, once for each call of a list you approve in one form |
+| `download_documents` | `GET /api/v1/docs/{doc_token}/` and the PDF it links to, for each of up to 25 documents, into a folder of your computer. It changes nothing at ZapSign |
 
 A write takes the request's JSON as `body` and sends it to ZapSign as it is, so every option in
 [ZapSign's documentation](https://docs.zapsign.com.br) is available. That includes a document written in
@@ -272,6 +285,57 @@ description tells the agent about them.
 an absolute `file_path` (PDF or DOCX; a template only DOCX; `add_extra_document` only PDF), up to 10 MB, in place
 of the document in the body. The server checks that the file is what its name says, shows you its name, size and
 folder in the form, and sends the very file you approved: if it changes in between, nothing goes.
+
+**Several calls of the same write** need one approval instead of one each: `repeat_write` takes the name of a write
+and 2 to 20 calls of it. Every call is checked before you are asked, and one that is wrong stops them all. The
+form shows, in its four lines, how many there are, in which account, whether they delete, cost or message
+someone, what each one changes, and once what they have in common:
+
+```
+Send 4 × reprocess_document to ZapSign PRODUCTION?
+Document: "NDA Ana"; "NDA Luis"; "Services 2026"; "Lease 14"
+In all: its status signed, send_webhook true, resign_doc false
+```
+
+Nothing in it is folded away or counted as "more". Every value that is sent shows whole, in two lines when it
+takes them, and only a secret is not shown. How each thing stands (its status) was read and is not sent: without
+room for it, it is what goes first; and the folder of a file, which is not sent either, may show only its two
+ends. When the calls do not fit, nothing is asked and the agent is told how many do. Two fields that would read
+the same are refused, since you could not tell which one is sent.
+
+Your approval is for that very list, once. The calls go one by one, in order, each with the copy it keeps and
+its own line in the log, and stop at the first that fails or whose answer the log could not keep; the agent is
+told which were done, which failed (or may have arrived without an answer) and which were not sent. It does not
+take `sign_in_batch` or `download_documents`, which already take many.
+
+What the calls act on is there by its whole name while it fits. When it does not, what the names share is said
+once and each shows what follows, cut short and never so short that two read the same: `Document "Package A…":
+3520079…; 3520080…`. One whose name could not be read shows the end of its token. The agent is asked to show you
+before, in the chat, the list with the full names and ids. Twelve documents with names like that one fit in a
+form.
+
+**The PDFs of your documents.** `download_documents` takes 1 to 25 document tokens and the absolute path of a folder
+that already exists, and brings the signed PDFs (or the `original` ones), with the extra documents of each
+envelope unless told otherwise. The form says how many documents, into which folder, and that the agent will be
+able to read them whole:
+
+```
+Download 2 documents (signed, with their extras) from ZapSign PRODUCTION?
+Into "/Users/ana/Contracts/signed"
+The agent will be able to read the PDFs whole, personal data included.
+Documents (2): "NDA Ana", "NDA Luis"
+```
+
+- Files are named by the document's token (`<token>-signed.pdf`, `<token>-original.pdf`), with mode `0600`. Nothing
+  is written over, and a file gets its name only when it is whole and is a PDF. The limit is 100 MB each.
+- They come only from `https://zapsign.s3.amazonaws.com`, where ZapSign keeps them; a file at any other host is
+  refused and the answer names the host. That host never gets your API token, and the agent never gets the links.
+- The answer says for each file its path, size, SHA-256 and how many signers had signed, or why it did not come.
+- It brings what ZapSign has at that moment. A signed PDF exists before everybody has signed, and one was seen
+  without its last signature after that: the `check-signed-pdf` skill tells the agent how to look.
+- A client that follows tasks gets one as soon as you approve. This server does the work, so closing it stops the
+  download: the task then ends as failed and names the files that did come. Cancelling it stops it too. Files
+  half way are deleted. In any other client the call waits and says how it goes.
 
 **A background check** takes minutes. A client that follows MCP tasks (Claude Code 2.1.304 or newer) gets a task
 that ends with the result of `get_background_check`; it can be closed or restarted meanwhile, since the work is
@@ -291,6 +355,8 @@ key keeps its name and shows `[hidden]`, so a field ZapSign adds later is hidden
   IP addresses and location, phone fields (the last 4 digits are shown), form answers, background-check
   findings, webhook header values.
 - Errors go through the same filter.
+- **The exception is `download_documents`.** The filter does not read PDFs: the ones you approve are on your disk as
+  ZapSign has them, with names, ids and signatures, and an agent that can read that folder reads all of it.
 
 Known gaps: the signer token is shown, and it is enough to build a signing link. A phone number,
 coordinates or a date of birth written inside free text are not masked.
@@ -305,9 +371,23 @@ Every call is kept whole, with its arguments and ZapSign's full answer, in
   before the change is sent; the line of the change carries the same `before`;
 - folders `0700`, files `0600`;
 - `webhooks.jsonl` keeps the id of every webhook created, and is never pruned: ZapSign has no request that
-  lists webhooks, and the id is the only way to delete one.
+  lists webhooks, and the id is the only way to delete one. `list_created_webhooks` shows it to the agent
+  (id, type, date and the URL without its query), and a webhook deleted with `delete_webhook` is marked there.
+  It knows nothing of the webhooks created in ZapSign's panel or on another computer;
+- `tasks/` holds a small file for each download given as a task: the folder, the names of the files saved and,
+  at the end, the answer. They also go after 30 days.
 
-The answer the agent gets names the log entry's id, never the folder. The `Read` deny rule keeps Claude
+The answer the agent gets names the log entry's id, never the folder. To read an entry whole, run this in your
+own terminal with that id:
+
+```sh
+npx -y zapsign-mcp@1.3.0 log prod 0a1b2c3d
+```
+
+It prints only to a terminal, so a command the agent runs, whose output goes to the agent, gets nothing. That
+is a brake and not a barrier (see [Limits](#limits)).
+
+The `Read` deny rule keeps Claude
 Code's file tools out of it, and the file commands Claude Code recognises in Bash (`cat`, `head`, `tail`);
 the sandbox's `denyRead` closes it to every program a shell command starts.
 
@@ -323,6 +403,8 @@ WebFetch cannot reach the API. They do not stop:
 - **A command you let out of the sandbox.** When a command fails inside it, Claude can ask to run it
   unsandboxed ("Bash command (unsandboxed)"); if you approve, it runs without these limits.
   `"allowUnsandboxedCommands": false` takes that option away.
+- **A made-up terminal.** `zapsign-mcp log` prints a whole entry only to a terminal, and outside the sandbox a
+  program can pretend to be one. Inside it, the command cannot read the log folder.
 - **Code that runs outside the sandbox,** such as MCP servers and hooks. An agent you let edit their files
   can change what they do. An `Elicitation` hook, for one, can answer this server's forms for you.
 
@@ -339,8 +421,10 @@ on the client:
   Declining, closing the form, leaving it unanswered for 10 minutes or cancelling the call sends nothing. The
   form comes from the server, so allowing the tool in the client ("Always allow", an allowlist) does not skip it.
 - **A Claude Code too old to show forms** asks with its own prompt, because the write carries the
-  `anthropic/requiresUserInteraction` mark.
+  `anthropic/requiresUserInteraction` mark. It is not offered `repeat_write` for writes that ask, nor
+  `download_documents` while it asks, since only the server's form shows what they do whole.
 - **Any other client** is offered the reads, and only the writes you chose not to be asked for.
+  `download_documents` is not a read: such a client gets it only at the level `none`.
 
 **MCP 2026-07-28.** A client that speaks the stateless revision of MCP sends
 its protocol version, capabilities and name with every request instead of opening with `initialize`, and
@@ -355,8 +439,8 @@ To add it to Cursor or VS Code in one click (each button adds one server, starte
 
 | | Sandbox | Production |
 | --- | --- | --- |
-| Cursor | [![Install zapsign-sandbox in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=zapsign-sandbox&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInphcHNpZ24tbWNwQDEuMi4wIiwic2FuZGJveCJdfQ%3D%3D) | [![Install zapsign-prod in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=zapsign-prod&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInphcHNpZ24tbWNwQDEuMi4wIiwicHJvZCJdfQ%3D%3D) |
-| VS Code | [![Install zapsign-sandbox in VS Code](https://img.shields.io/badge/VS_Code-Install_zapsign--sandbox-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode:mcp/install%3F%7B%22name%22%3A%22zapsign-sandbox%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22zapsign-mcp%401.2.0%22%2C%22sandbox%22%5D%7D) | [![Install zapsign-prod in VS Code](https://img.shields.io/badge/VS_Code-Install_zapsign--prod-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode:mcp/install%3F%7B%22name%22%3A%22zapsign-prod%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22zapsign-mcp%401.2.0%22%2C%22prod%22%5D%7D) |
+| Cursor | [![Install zapsign-sandbox in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=zapsign-sandbox&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInphcHNpZ24tbWNwQDEuMy4wIiwic2FuZGJveCJdfQ%3D%3D) | [![Install zapsign-prod in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=zapsign-prod&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInphcHNpZ24tbWNwQDEuMy4wIiwicHJvZCJdfQ%3D%3D) |
+| VS Code | [![Install zapsign-sandbox in VS Code](https://img.shields.io/badge/VS_Code-Install_zapsign--sandbox-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode:mcp/install%3F%7B%22name%22%3A%22zapsign-sandbox%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22zapsign-mcp%401.3.0%22%2C%22sandbox%22%5D%7D) | [![Install zapsign-prod in VS Code](https://img.shields.io/badge/VS_Code-Install_zapsign--prod-0098FF?style=flat-square)](https://vscode.dev/redirect?url=vscode:mcp/install%3F%7B%22name%22%3A%22zapsign-prod%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22zapsign-mcp%401.3.0%22%2C%22prod%22%5D%7D) |
 
 - **The token.** The buttons put none in the client's settings. On macOS the server reads it from the
   Keychain ([step 1](#1-give-it-your-token)); elsewhere, add `ZAPSIGN_SANDBOX_TOKEN` or `ZAPSIGN_PROD_TOKEN`
@@ -388,6 +472,9 @@ npm test
 The tests never reach ZapSign or the Keychain. `tests/zapsign-collection.json` lists every request the
 server must have a tool for: the Postman collection's, and the ones only the documentation has.
 
+The [evals](evals/README.md) check with a real model that each tool, skill and task is used as it should.
+A pull request runs those of what it changes for the model, and a release runs them all.
+
 ### Releasing
 
 1. In a pull request, set the new version in `package.json`, in `server.json` (twice), in
@@ -395,11 +482,14 @@ server must have a tool for: the Postman collection's, and the ones only the doc
    in `mcp.json` (both `npx` commands, which Cursor's and VS Code's plugins start), in the README's `npx`
    commands and in its install buttons (the failing test prints the links for the new version). The
    tests fail until all of them agree.
-2. Once it is merged, publish a GitHub release whose tag is `v` and that version, such as `v1.2.0`. The
+2. Once it is merged, publish a GitHub release whose tag is `v` and that version, such as `v1.3.0`. The
    plugin follows `main`, so its users can update to a version npm does not have yet: release and approve
    soon after the merge.
-3. The [`publish`](.github/workflows/publish.yml) workflow checks the tag against the version, runs the
-   tests and stages the version on npm through npm's trusted publishing (no token).
+3. The [`publish`](.github/workflows/publish.yml) workflow checks the tag against the version, runs every
+   eval and the tests, and stages the version on npm through npm's trusted publishing (no token). The evals
+   need the repository's secret `ANTHROPIC_API_KEY`, a key of the [Claude Console](https://platform.claude.com)
+   with credit: without it nothing is staged. If an eval fails nothing is staged either; running the job
+   again plays only what had not passed.
 4. Approve the staged version on [npmjs.com](https://www.npmjs.com/package/zapsign-mcp) with 2FA. Only
    then does it go live, and the workflow lists it in the
    [MCP Registry](https://registry.modelcontextprotocol.io). It waits an hour for the approval; after

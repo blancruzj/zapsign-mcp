@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 // zapsign-mcp sandbox|prod — an MCP server (stdio) through which an agent works with ZapSign.
+// zapsign-mcp log sandbox|prod <id> — prints one entry of the log, whole, to a person's terminal.
 //
 // A GET is a read (the tools named get_… and list_…) and runs freely. Every other request
 // changes something at ZapSign, or sends it a file, and runs only after the user approves that
@@ -34,7 +35,8 @@
 // shows). The full answer is kept for the user in the XDG state folder, zapsign-mcp/sandbox/ or
 // prod/ under $XDG_STATE_HOME or ~/.local/state, one file per day, 30 days. A created webhook's
 // id is kept as well, in webhooks.jsonl there, which is never pruned: ZapSign has no request
-// that lists webhooks and the id is the only way to delete one later. No answer says where
+// that lists webhooks and the id is the only way to delete one later (list_created_webhooks
+// reads that file, and asks ZapSign nothing). No answer says where
 // that folder is, and the agent's settings should deny reading it: the unfiltered answers are
 // the user's to read. Starting the server sends nothing, reads no key and writes no file.
 //
@@ -58,7 +60,12 @@ const readline = require('node:readline');
 // Found next to the real file, also through the link npm puts on the PATH.
 const { filter, filterCsv } = require('../lib/response-filter.js');
 const { bytes, count, cut, fields, fitting, plain, quoted, summary } = require('../lib/form.js');
+const { formOfMany, partsOf, reportOf } = require('../lib/repeat.js');
+const { showEntry } = require('../lib/log-entry.js');
 const { loadSkills, EXTENSION: SKILLS_EXTENSION } = require('../lib/skills.js');
+const { pooled } = require('../lib/pool.js');
+const { saveFile, NotSaved, MOST_BYTES } = require('../lib/download.js');
+const { taskNotes } = require('../lib/task-notes.js');
 const tasks = require('../lib/tasks.js');
 const PACKAGE_VERSION = require('../package.json').version;
 
@@ -85,6 +92,18 @@ const TIMEOUT_MS = 30000;
 // How long the form of a write waits for the name of what the write acts on.
 const LOOK_UP_MS = 10000;
 const LOG_DAYS = 30;
+// How many documents one status call takes, and how many requests it has under way at once.
+const MOST_STATUSES = 50;
+const AT_ONCE = 5;
+// How many calls of one write a single approval may cover, if they fit in its form.
+const MOST_REPEATED = 20;
+// How many documents one download may bring. The files ZapSign gives are at one host, the same for
+// both environments, by links that lapse: older than this, the document is asked for again.
+const MOST_DOWNLOADED = 25;
+const FILES_HOST = 'zapsign.s3.amazonaws.com';
+const LINK_MS = 60 * 1000;
+// How often a client may ask how a task of this process goes: it costs no request.
+const HERE_POLL_MS = 2 * 1000;
 const SKILLS_ROOT = path.join(__dirname, '..', 'skills');
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 // What ZapSign takes as a document, a PDF or a DOCX.
@@ -139,9 +158,9 @@ const write = (name, method, template, description, options = {}) => ({
 const NO_BODY = { body: 'none' };
 const TOOLS = [
   read('get_document', '/api/v1/docs/{doc_token}/',
-    'One document by its token: status, dates, and each signer with their status and signed_at.'),
+    'One document by its token: status, dates, and each signer with their status and signed_at. For the state of several documents, get_documents_status gives them all in one answer.'),
   read('list_documents', '/api/v1/docs/',
-    'Documents of the account, one page at a time, newest first unless sort_order says otherwise.', {
+    'Documents of the account, one page at a time, the oldest first unless sort_order is desc. created_from and created_to go together: to see from one day on, give today as the other. A deleted document is listed too, with deleted: true and the status it had. Each extra document of an envelope is a row of its own that does not say so and stays pending whatever becomes of its envelope: get_document of an extra gives only its name, its files and parent_doc_token, the envelope whose status counts. A refused document is asked for as refused and comes back as recusado.', {
       page: { type: 'integer', minimum: 1 },
       status: { type: 'string', enum: ['pending', 'signed', 'refused'] },
       external_id: { type: 'string' },
@@ -150,7 +169,8 @@ const TOOLS = [
       created_from: { type: 'string', description: 'YYYY-MM-DD' },
       created_to: { type: 'string', description: 'YYYY-MM-DD' },
       sort_order: { type: 'string', enum: ['asc', 'desc'] },
-    }),
+      // One date alone is ignored by ZapSign without an error, and every document comes back.
+    }, { together: ['created_from', 'created_to'], alone: 'with only one ZapSign ignores it and lists every document of the account' }),
   read('get_document_audit_trail', '/api/v1/docs/signer-log/{doc_token}',
     'What happened to a document, event by event: who did what, when, and how they were authenticated.'),
   read('get_signer', '/api/v1/signers/{signer_token}/',
@@ -172,7 +192,7 @@ const TOOLS = [
       end_date: { type: 'string', description: 'YYYY-MM-DD' },
     }, { csv: true }),
   read('get_background_check', '/api/v1/checks/{check_id}/',
-    'A background check by its id: who was checked, status (not_started, in_progress, delayed, error, completed), type, country, and whether its PDF report is ready. Ids, dates of birth and the report link stay in the log.'),
+    'A background check by its id: who was checked, status (not_started, in_progress, delayed, error, completed), type, country, and whether its PDF report is ready. What each database found is not here: get_background_check_details gives it, with the check_id alone. A check takes minutes: one reading says how it stands, and another right after it says the same. Ids, dates of birth and the report link stay in the log.'),
   read('get_background_check_details', '/api/v1/checks/{check_id}/details/',
     'What each database consulted by a background check returned: database, result, severity, the name found and the labels of what it found. The values found stay in the log.', {
       lang: { type: 'string', enum: ['es', 'en', 'pt-br'] },
@@ -196,7 +216,7 @@ const TOOLS = [
   write('reorder_envelope_documents', 'PUT', '/api/v1/docs/{doc_token}/document-display-order/',
     'Sets the order of a document and its extra documents. Body: document_display_order[], the tokens in the order wanted.'),
   write('resend_notifications', 'POST', '/api/v1/docs/{doc_token}/resend-notifications-bulk/',
-    'Sends the signing notification again to every signer of a document who has not signed.', NO_BODY),
+    'Sends the signing notification again to every signer of a document who has not signed.', { ...NO_BODY, notifies: true }),
   write('update_document', 'PUT', '/api/v1/docs/{doc_token}/',
     'Changes a document that is still pending: its name, signing deadline, folder, or the names of its extra documents. Body: name, date_limit_to_sign (YYYY-MM-DD), folder_path or folder_token, extra_docs[] of { token, name }.', { backup: 'get_document' }),
   write('reprocess_document', 'POST', '/api/v1/docs/{doc_token}/reprocess-doc/',
@@ -212,7 +232,7 @@ const TOOLS = [
   write('validate_pdf_signature', 'POST', '/api/v1/validate-pdf-signature/',
     'Sends a signed PDF from this computer to ZapSign, which says whether its signature is valid and who made it.', { ...NO_BODY, file: ['pdf'], upload: true }),
   write('sign_in_batch', 'POST', '/api/v1/sign/',
-    'Signs pending documents in the name of a user. A signature made this way binds that person. Body: user_token, signer_tokens[].', { destructive: true }),
+    'Signs pending documents in the name of a user. A signature made this way binds that person. Body: user_token, signer_tokens[].', { destructive: true, alreadyMany: true }),
   write('add_timestamp', 'POST', '/api/v1/timestamp/',
     'Adds a legal timestamp to a PDF that is public on the web. Body: url.'),
   write('add_timestamp_keeping_signature', 'POST', '/api/v1/timestamp/no-signature',
@@ -236,7 +256,7 @@ const TOOLS = [
   write('create_webhook', 'POST', '/api/v1/user/company/webhook/',
     'Registers a webhook and saves the id it returns to the webhook registry kept for the user, since ZapSign has no request that lists webhooks and the id is the only way to delete one later. Body: url, type, and optionally doc_token and headers[].'),
   write('delete_webhook', 'DELETE', '/api/v1/user/company/webhook/delete/',
-    'Deletes a webhook. Body: id.', { destructive: true }),
+    'Deletes a webhook. Body: id, as list_created_webhooks gives it for one created here.', { destructive: true }),
   write('create_webhook_header', 'POST', '/api/v1/user/company/webhook/header/',
     'Adds headers to a webhook. Body: id of the webhook, headers[].'),
   write('delete_webhook_header', 'DELETE', '/api/v1/user/company/webhook/header/delete/',
@@ -257,7 +277,44 @@ const TOOLS = [
     'Partner API: blocks or unblocks a client account. Body: client_api_token, payment_status.', { destructive: true }),
 ];
 
-const reads = (tool) => tool.method === 'GET';
+// Tools that are not one request of ZapSign's API: what each does is written in createServer
+// (`localCalls`). They take the arguments listed here. One that is not a read (`reads`) asks as
+// the writes do, but only in a form of this server, since nothing else would say what it does.
+const local = (name, properties, required, description, options = {}) => ({ name, local: true, properties, required, description, ...options });
+const LOCAL_TOOLS = [
+  local('get_documents_status', {
+    doc_tokens: { type: 'array', items: token('document'), minItems: 1, maxItems: MOST_STATUSES, description: `Tokens of the documents, up to ${MOST_STATUSES}` },
+  }, ['doc_tokens'],
+  'The state of up to 50 documents in one short answer: for each its token, name, status, whether it was deleted, its dates, and the token, status and signed_at of each signer. Use it instead of get_document to review many documents. An extra document of an envelope has no status of its own: it comes with that of its envelope (extra_document_of). One that cannot be read says why, and the others still come.', { reads: true }),
+  local('list_created_webhooks', {}, [],
+    'The webhooks created with this server on this computer: id, type, URL without its query, when each was created and, if it was deleted here, when. ZapSign has no request that lists webhooks: one created in its panel or by other means is not here, and one deleted there still is.', { reads: true }),
+  local('repeat_write', {
+    tool: { type: 'string', description: 'Name of the write to repeat' },
+    calls: { type: 'array', items: { type: 'object' }, minItems: 2, maxItems: MOST_REPEATED, description: 'The arguments of each call, as that write takes them, in the order to send them' },
+  }, ['tool', 'calls'],
+  `Sends several calls of one write of this server, 2 to ${MOST_REPEATED}, one by one and in order, with a single approval of the whole list. Use it instead of calling the same write many times. All are checked before the user is asked: with one wrong, none is sent. It stops at the first that fails, and says which were done, which failed and which were not sent. The form shows whole every value that is sent, so fewer may fit: the answer then says how many. It cuts names short, so first show the user in the chat, in this same answer, a list with the full name and id of what each call acts on. Not for sign_in_batch, which already signs many.`, {
+    repeats: true,
+    asking: { all: 'Runs only after the user approves the whole list, in one form.', destructive: 'Asks the user, once for the whole list, when the write it repeats asks.' },
+    form: { title: 'Send all these calls to ZapSign', yes: 'Yes sends all of them. No, or no answer, sends none.', does: 'send them all' },
+  }),
+  local('download_documents', {
+    doc_tokens: { type: 'array', items: token('document'), minItems: 1, maxItems: MOST_DOWNLOADED, description: `Tokens of the documents, up to ${MOST_DOWNLOADED}` },
+    folder: { type: 'string', description: 'Absolute path of a folder of this computer that already exists' },
+    version: { type: 'string', enum: ['signed', 'original'], description: 'signed, the default, is the PDF with the signatures it has now; original is the one that was sent' },
+    include_extras: { type: 'boolean', description: 'Whether the extra documents of each envelope come too: true unless you say false' },
+  }, ['doc_tokens', 'folder'],
+  `Downloads the PDFs of 1 to ${MOST_DOWNLOADED} documents into a folder of this computer, so that they can be opened and read. Every other tool hides the links of the files. For each file it gives the path, size, SHA-256 and how many signers had signed. It brings what ZapSign has now and waits for nothing: a signed file can exist with signatures missing. It writes over no file. The PDFs are not filtered and hold personal data.`, {
+    unfiltered: true,
+    runsHere: true,
+    form: {
+      title: 'Download to this computer', yes: 'Yes downloads them. No, or no answer, downloads nothing.', does: 'download them', nothing: 'downloads nothing',
+      undone: 'nothing was downloaded', changed: 'the folder is not the one the user saw in its form (call the tool again for a new form)',
+    },
+  }),
+];
+const toolNamed = (name) => TOOLS.find((tool) => tool.name === name) || LOCAL_TOOLS.find((tool) => tool.name === name);
+
+const reads = (tool) => (tool.local ? Boolean(tool.reads) : tool.method === 'GET');
 const pathNames = (tool) => [...tool.template.matchAll(/\{(\w+)\}/g)].map((found) => found[1]);
 const routeOf = (tool, args) => tool.template.replace(/\{(\w+)\}/g, (_, name) => encodeURIComponent(args[name]));
 // The files a tool takes from this computer by their path (`file` in TOOLS), so that a document
@@ -271,6 +328,7 @@ const kindsOf = (tool) => tool.file.map((kind) => FILE_KINDS[kind].called).join(
 // The fields by which a body gives the document itself.
 const SOURCES = ['url_pdf', 'base64_pdf', 'url_docx', 'base64_docx', 'docx_url', 'markdown_text'];
 function properties(tool) {
+  if (tool.local) return tool.properties;
   const result = {};
   for (const name of pathNames(tool)) result[name] = IN_PATH[name];
   Object.assign(result, tool.query);
@@ -284,16 +342,18 @@ function properties(tool) {
   if (tool.body === 'required') result.body = { type: 'object', description: 'The JSON body of the request, sent to ZapSign as it is' };
   return result;
 }
-const required = (tool) => [...pathNames(tool), ...(tool.upload ? ['file_path'] : []), ...(tool.body === 'required' ? ['body'] : [])];
+const required = (tool) => (tool.local ? tool.required : [...pathNames(tool), ...(tool.upload ? ['file_path'] : []), ...(tool.body === 'required' ? ['body'] : [])]);
 
 // Which writes wait for the user's approval, by what the installer chose: a read never does.
 const LEVELS = ['all', 'destructive', 'none'];
-const asksFor = (tool, level) => !reads(tool) && (level === 'all' || (level === 'destructive' && Boolean(tool.destructive)));
+// What destroys nothing but gives the agent what the filter would hide (`unfiltered`) asks as what does.
+const asksFor = (tool, level) => !reads(tool) && (level === 'all' || (level === 'destructive' && Boolean(tool.destructive || tool.unfiltered)));
 
 // A write's description ends saying that a copy is kept, when one is, and whether it asks first.
 const BACKUP_NOTE = "The version before the change is kept in the user's log.";
-const describe = (tool, asks) => {
+const describe = (tool, asks, level) => {
   if (reads(tool)) return tool.description;
+  if (tool.asking && tool.asking[level]) return `${tool.description} ${tool.asking[level]}`;
   return [
     tool.description, ...(tool.backup ? [BACKUP_NOTE] : []),
     asks ? 'Runs only after the user approves the call.' : 'Runs at once: this server was set up not to ask for it.',
@@ -302,15 +362,40 @@ const describe = (tool, asks) => {
 // What a client is told about a tool. `asks` says whether it waits for the user's approval, and
 // `marked` whether it carries the mark that makes Claude Code ask on every call, whatever its
 // permission mode.
-const definition = (tool, asks, marked) => ({
+const definition = (tool, asks, marked, level) => ({
   name: tool.name,
-  description: describe(tool, asks),
+  description: describe(tool, asks, level),
   inputSchema: { type: 'object', properties: properties(tool), required: required(tool), additionalProperties: false },
-  annotations: reads(tool) ? { readOnlyHint: true } : { readOnlyHint: false, destructiveHint: Boolean(tool.destructive) },
+  annotations: reads(tool) ? { readOnlyHint: true } : { readOnlyHint: false, destructiveHint: Boolean(tool.destructive || tool.repeats) },
   ...(marked ? { _meta: { 'anthropic/requiresUserInteraction': true } } : {}),
 });
 
 const failure = (text) => ({ content: [{ type: 'text', text }], isError: true });
+
+// How a value breaks the rule of its argument, or null.
+function misfit(what, value, rule) {
+  if (rule.type === 'integer' && !(Number.isInteger(value) && value >= (rule.minimum ?? value))) {
+    return `${what} must be a whole number, ${rule.minimum} or more`;
+  }
+  if (rule.type === 'boolean' && typeof value !== 'boolean') return `${what} must be true or false`;
+  if (rule.type === 'object' && !isObject(value)) return `${what} must be an object`;
+  if (rule.type === 'array') {
+    if (!Array.isArray(value)) return `${what} must be a list`;
+    if (value.length < rule.minItems || value.length > rule.maxItems) return `${what} must hold ${rule.minItems} to ${rule.maxItems} items, not ${value.length}`;
+    for (const [i, item] of value.entries()) {
+      const wrong = misfit(`${what}, item ${i + 1},`, item, rule.items);
+      if (wrong) return wrong;
+    }
+  }
+  if (rule.type === 'string') {
+    if (typeof value !== 'string') return `${what} must be text`;
+    if (rule.pattern && !new RegExp(rule.pattern).test(value)) {
+      return `${what} is not ${rule.pattern === EMAIL_ADDRESS ? 'an email address' : 'a token (letters, digits and hyphens)'}`;
+    }
+    if (rule.enum && !rule.enum.includes(value)) return `${what} must be one of: ${rule.enum.join(', ')}`;
+  }
+  return null;
+}
 
 // What is wrong with the arguments of a call, or null. Nothing a tool does not document is
 // ever passed on to ZapSign.
@@ -324,21 +409,12 @@ function problem(tool, args) {
     if (args[name] === undefined) return `'${name}' is missing`;
   }
   for (const [name, value] of Object.entries(args)) {
-    if (value === undefined) continue;
-    const rule = rules[name];
-    if (rule.type === 'integer' && !(Number.isInteger(value) && value >= (rule.minimum ?? value))) {
-      return `'${name}' must be a whole number, ${rule.minimum} or more`;
-    }
-    if (rule.type === 'object' && (value === null || typeof value !== 'object' || Array.isArray(value))) {
-      return `'${name}' must be an object`;
-    }
-    if (rule.type === 'string') {
-      if (typeof value !== 'string') return `'${name}' must be text`;
-      if (rule.pattern && !new RegExp(rule.pattern).test(value)) {
-        return `'${name}' is not ${rule.pattern === EMAIL_ADDRESS ? 'an email address' : 'a token (letters, digits and hyphens)'}`;
-      }
-      if (rule.enum && !rule.enum.includes(value)) return `'${name}' must be one of: ${rule.enum.join(', ')}`;
-    }
+    const wrong = value === undefined ? null : misfit(`'${name}'`, value, rules[name]);
+    if (wrong) return wrong;
+  }
+  if (tool.together) {
+    const missing = tool.together.filter((name) => args[name] === undefined);
+    if (missing.length > 0 && missing.length < tool.together.length) return `${tool.together.map((name) => `'${name}'`).join(' and ')} go together: ${tool.alone}`;
   }
   if (tool.file && !tool.upload && args.file_path !== undefined) {
     const twice = SOURCES.find((name) => Object.hasOwn(args.body, name));
@@ -413,9 +489,9 @@ function targetOf(args) {
 // The summary a write is approved by (../lib/form.js says why it is four lines): what is sent and
 // where; what it acts on; the document or the people it brings; and every other field.
 const PERSON = ['name', 'email', 'phone_country', 'phone_number'];
-function person({ name, email, phone_country: country, phone_number: phone }) {
+function person({ name, email, phone_country: country, phone_number: phone }, most = 40) {
   const mail = typeof email === 'string' && new RegExp(EMAIL_ADDRESS).test(email) ? `<${email}>` : quoted(email ?? '');
-  return [name ? quoted(name, 40) : '(no name)', email ? mail : '', phone ? `+${cut(plain(country ?? ''), 4)} ${cut(plain(phone), 20)}` : ''].filter(Boolean).join(' ');
+  return [name ? quoted(name, most) : '(no name)', email ? mail : '', phone ? `+${cut(plain(country ?? ''), 4)} ${cut(plain(phone), 20)}` : ''].filter(Boolean).join(' ');
 }
 function sourceIn(body) {
   const name = SOURCES.find((candidate) => typeof body[candidate] === 'string');
@@ -464,15 +540,74 @@ function summaryOf(tool, args, file, target, found, settings, environment) {
   if (!brings) {
     const people = peopleIn(tool, body);
     for (const name of people.flatMap(Object.keys)) if (!PERSON.includes(name)) options.add(cut(plain(name), 40));
-    if (people.length > 0) [brings] = fitting(tool.name === 'add_signer' ? 'New signer' : 'Signers', people.map(person));
+    if (people.length > 0) [brings] = fitting(tool.name === 'add_signer' ? 'New signer' : 'Signers', people.map((one) => person(one)));
     else if (found && found.signers) brings = found.signers;
   }
   const others = options.size > 0 ? [`per signer ${[...options].join('/')}`] : [];
   return summary([head, about, brings], (rows) => fields(about || brings ? 'Also' : 'With', body, others, rows));
 }
 
+// Whether a call makes ZapSign message a person: always (`notifies`), or because it asks for it.
+const TELLS = /^(?:signer_)?send_automatic_|^notify_signer$/;
+const asksToTell = (value) => value !== null && typeof value === 'object'
+  && Object.entries(value).some(([name, inner]) => (inner === true && TELLS.test(name)) || asksToTell(inner));
+
+// A path, or its two ends when it is longer than so many letters: they say more than its start alone.
+const ends = (place, first, last) => {
+  const letters = [...plain(place)];
+  return JSON.stringify(letters.length > first + last + 1 ? `${letters.slice(0, first).join('')}…${letters.slice(-last).join('')}` : letters.join(''));
+};
+
+// Signers who bring nothing but who they are, all of which `person` says, and the variables of a
+// template, each once.
+const saidWhole = ({ email, phone_country: country, phone_number: phone }) => (email === undefined || new RegExp(EMAIL_ADDRESS).test(email))
+  && ((country === undefined && phone === undefined) || (/^\d{1,4}$/.test(country) && /^\d[\d ().-]{0,19}$/.test(phone)));
+const onlyPeople = (value) => Array.isArray(value) && value.length > 0
+  && value.every((one) => isObject(one) && Object.entries(one).every(([name, said]) => PERSON.includes(name) && typeof said === 'string' && said !== '') && saidWhole(one));
+const onlyVariables = (value) => Array.isArray(value) && value.length > 0
+  && value.every((one) => isObject(one) && Object.keys(one).sort().join() === 'de,para' && typeof one.de === 'string');
+
+// One call of several as their form tells it (../lib/repeat.js): what it acts on, by the name and
+// the status that `found` has for it, and every field, each with its place in the call (`at`).
+// `folderRead` says how the folder of its file reads.
+function callIn(args, file, target, found, folderRead) {
+  const { body, file_path: givenPath, ...others } = args;
+  const aboutTarget = (name, value) => target && name === target.name && value === target.token;
+  const parts = Object.entries(others).filter(([name, value]) => !aboutTarget(name, value)).flatMap(([name, value]) => partsOf({ [name]: value }));
+  for (const [name, value] of Object.entries(isObject(body) ? body : {})) {
+    if (aboutTarget(name, value)) continue;
+    const at = ['body', name];
+    // The signers read as people do, not as JSON, and the variables one by one, so that what is the
+    // same in all is told once.
+    if (name === 'signers' && onlyPeople(value)) parts.push({ name, at, text: value.map((one) => person(one, Infinity)).join(' + '), same: canonical(value) });
+    else if (name === 'data' && onlyVariables(value)) parts.push(...value.flatMap(({ de, para }, i) => partsOf({ [`data ${de}`]: para }, '', [...at, value.slice(0, i).filter((one) => one.de === de).length])));
+    else parts.push(...partsOf({ [name]: value }, Object.hasOwn(others, name) ? 'body.' : '', ['body']));
+  }
+  return {
+    ...(target ? { called: target.called, about: found.name ?? `${target.token} (name not read)`, id: target.token, name: found.named, note: found.name === undefined ? ' (name not read)' : ' (no name)' } : {}),
+    parts: [
+      ...(target && found.status !== '' ? [{ name: 'its status', at: ['found', 'status'], read: true, text: found.status ?? 'not read', same: found.status ?? '' }] : []),
+      ...parts,
+      ...(file ? [
+        { name: 'file_path', at: ['file_path'], text: `${JSON.stringify(plain(path.basename(givenPath)))} (${FILE_KINDS[file.kind].called}, ${bytes(file.data.length)})`, same: `${givenPath} ${file.digest}` },
+        { name: 'in the folder', at: ['file_path', 'folder'], text: folderRead(path.dirname(givenPath)), same: path.dirname(givenPath) },
+      ] : []),
+    ],
+  };
+}
+
+// The ways to read the folders that the files of these calls come from: whole, and then by both ends,
+// shorter each time. They are where this server reads and are not sent, so they give way when the form
+// has no room; but not so much that two of them would read the same.
+function foldersIn(calls) {
+  const folders = [...new Set(calls.filter((one) => one.file_path !== undefined).map((one) => path.dirname(one.file_path)))];
+  const byEnds = [[12, 34], [8, 20]].map(([first, last]) => (folder) => ends(folder, first, last));
+  return [(folder) => JSON.stringify(plain(folder)), ...byEnds.filter((read) => folders.length > 0 && new Set(folders.map(read)).size === folders.length)];
+}
+
 function createServer({
   environment, fetch, readKey, logRoot, now, toClient, level = 'all', skillsRoot = SKILLS_ROOT, approvalMs = APPROVAL_MS, progressMs = PROGRESS_MS,
+  mostBytes = MOST_BYTES,
 }) {
   if (!Object.hasOwn(ENVIRONMENTS, environment)) throw new Error(`unknown environment '${environment}'`);
   const settings = ENVIRONMENTS[environment];
@@ -492,24 +627,26 @@ function createServer({
   const asks = (tool) => asksFor(tool, level);
   // A write is offered when this environment is not read-only and, unless the installer chose
   // not to be asked for it, the user can approve the call.
-  const offered = (tool, who) => reads(tool) || (!settings.readOnly && (!asks(tool) || confirmsInForm(who) || asksByItself(who)));
+  const offered = (tool, who) => reads(tool)
+    || (!settings.readOnly && (!asks(tool) || confirmsInForm(who) || (asksByItself(who) && !tool.local)));
 
   // The form that asks the user to approve one write, the same in both eras. Claude Code shows
   // Accept and Decline under every form, so there it asks for nothing else; another client gets
   // one Yes or No to answer.
   function formFor(tool, message, who) {
     const bare = isClaudeCode(who);
+    const { title, yes, does, nothing = 'sends nothing' } = tool.form ?? { title: `Send ${tool.name} to ZapSign`, yes: 'Yes sends this call. No, or no answer, sends nothing.', does: 'send it' };
     return {
       ...(who.version >= MODES_SINCE ? { mode: 'form' } : {}),
-      message: bare ? message : `${message}\n\nAnswer Yes (or tick the box) and submit to send it. No, declining or closing this sends nothing.`,
+      message: bare ? message : `${message}\n\nAnswer Yes (or tick the box) and submit to ${does}. No, declining or closing this ${nothing}.`,
       requestedSchema: bare ? { type: 'object', properties: {} } : {
         type: 'object',
-        properties: { confirm: { type: 'boolean', title: `Send ${tool.name} to ZapSign (${environment})`, description: 'Yes sends this call. No, or no answer, sends nothing.', default: false } },
+        properties: { confirm: { type: 'boolean', title: `${title} (${environment})`, description: yes, default: false } },
         required: ['confirm'],
       },
     };
   }
-  const refusal = (tool) => (why) => failure(`${tool.name} was not approved: ${why}, so nothing was sent.`);
+  const refusal = (tool) => (why) => failure(`${tool.name} was not approved: ${why}, so ${(tool.form && tool.form.undone) || 'nothing was sent'}.`);
   // What the user answered, as the agent is told it. Null when the user said Yes.
   // `bare` says the form had nothing to answer but Accept or Decline.
   function verdict(tool, result, bare) {
@@ -525,32 +662,42 @@ function createServer({
   // the approval each tools/call is waiting for, so that a call the client cancels drops it.
   const answers = new Map();
   const approvals = new Map();
+  // What stops a call that goes on after its approval, by the id of its request.
+  const running = new Map();
   let asked = 0;
+
+  // Says to the client how a call goes, when the call brought a token for it.
+  function progressOf(params) {
+    const meta = params._meta;
+    const progressToken = meta && (typeof meta.progressToken === 'string' || typeof meta.progressToken === 'number') ? meta.progressToken : undefined;
+    if (progressToken === undefined || typeof toClient !== 'function') return null;
+    let progress = 0;
+    return (message) => {
+      progress += 1;
+      toClient({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress, message } });
+    };
+  }
 
   // Asks the user, in a form the client shows, to approve one write. Resolves to null when the
   // user said Yes, else to the failure to answer: a decline, a dismissal, an accept without the
   // Yes, an error from the client, a cancelled call or no answer in time all send nothing.
-  // `sumUp` writes the form's message, which may ask ZapSign for the name of what is changed.
+  // `sumUp` writes the form's message, which may ask ZapSign for the name of what is changed; it may
+  // find there what keeps the call from being asked for at all (`wrong`, the failure to answer).
   async function approval(tool, sumUp, params, requestId) {
     const refused = refusal(tool);
     const cancelled = new Promise((resolve) => { if (requestId !== undefined) approvals.set(requestId, () => resolve({ cancelled: true })); });
     const message = await Promise.race([sumUp(), cancelled]);
-    if (message.cancelled) {
+    if (message.cancelled || message.wrong) {
       approvals.delete(requestId);
-      return refused('the call was cancelled');
+      return message.wrong || refused('the call was cancelled');
     }
     asked += 1;
     const id = `${serverName}-approval-${asked}`;
     const answered = new Promise((resolve) => answers.set(id, resolve));
     toClient({ jsonrpc: '2.0', id, method: 'elicitation/create', params: formFor(tool, message, session) });
     // While the user reads the form, the client hears every so often that the call is alive.
-    const meta = params._meta;
-    const progressToken = meta && (typeof meta.progressToken === 'string' || typeof meta.progressToken === 'number') ? meta.progressToken : undefined;
-    let progress = 0;
-    const ticker = progressToken === undefined ? null : setInterval(() => {
-      progress += 1;
-      toClient({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress, message: `Waiting for the user to approve ${tool.name}` } });
-    }, progressMs);
+    const say = progressOf(params);
+    const ticker = say && setInterval(() => say(`Waiting for the user to approve ${tool.name}`), progressMs);
     if (ticker) ticker.unref();
     let timer;
     const outcome = await Promise.race([
@@ -580,20 +727,21 @@ function createServer({
     for (const [name, lapses] of spent) if (lapses < time) spent.delete(name);
     for (const [name, held] of asking) if (held.lapses < time) asking.delete(name);
   };
-  function stateFor(tool, args, file, bare) {
+  function stateFor(tool, args, digest, bare) {
     const time = now().getTime();
     forget(time);
     const name = crypto.randomBytes(24).toString('base64url');
-    asking.set(name, { tool: tool.name, args: canonical(args), digest: file && file.digest, bare, lapses: time + approvalMs });
+    asking.set(name, { tool: tool.name, args: canonical(args), digest, bare, lapses: time + approvalMs });
     return name;
   }
-  async function approvalInRetry(tool, args, file, sumUp, params, who) {
+  async function approvalInRetry(tool, args, digest, sumUp, params, who) {
     const ask = async () => {
       const message = await sumUp();
+      if (message.wrong) return message.wrong;
       return {
         resultType: 'input_required',
         inputRequests: { confirm: { method: 'elicitation/create', params: formFor(tool, message, who) } },
-        requestState: stateFor(tool, args, file, isClaudeCode(who)),
+        requestState: stateFor(tool, args, digest, isClaudeCode(who)),
       };
     };
     if (params.requestState === undefined) return ask();
@@ -603,7 +751,7 @@ function createServer({
     const held = typeof name === 'string' ? asking.get(name) : undefined;
     if (!held) return refused('its approval does not come from this server, or has lapsed (call the tool again for a new form)');
     if (held.tool !== tool.name || held.args !== canonical(args)) return refused('its approval was given for another call');
-    if (held.digest !== (file && file.digest)) return refused('the file changed after the user saw its form (call the tool again for a new form)');
+    if (held.digest !== digest) return refused((tool.form && tool.form.changed) || 'the file changed after the user saw its form (call the tool again for a new form)');
     const time = now().getTime();
     if (!(time <= held.lapses)) return refused(`its approval is older than ${Math.round(approvalMs / 60000)} minutes (call the tool again for a new form)`);
     const result = isObject(params.inputResponses) ? params.inputResponses.confirm : undefined;
@@ -653,24 +801,30 @@ function createServer({
   // What a write acts on, as its form names it. The user sees the token alone when ZapSign cannot
   // say in time what it is; the write itself still reads it first where a copy is kept.
   async function lookUp(target, key) {
-    const reader = TOOLS.find((candidate) => candidate.name === target.reader);
+    const reader = toolNamed(target.reader);
     let why;
+    let missing = false;
     try {
       const response = await send('GET', `${settings.host}${routeOf(reader, { [pathNames(reader)[0]]: target.token })}`, key, undefined, LOOK_UP_MS);
       const it = response.status === 200 ? await response.json() : null;
       if (isObject(it) && typeof it.name === 'string') {
-        const status = typeof it.status === 'string' ? ` (${cut(plain(it.status), 30)})` : '';
+        const status = typeof it.status === 'string' ? cut(plain(it.status), 30) : '';
         const signers = Array.isArray(it.signers) ? it.signers.filter(isObject) : [];
+        const name = target.reader === 'get_signer' ? person(it) : quoted(it.name);
         return {
-          text: `${target.called} ${target.reader === 'get_signer' ? person(it) : quoted(it.name)}${status}`,
+          name,
+          named: it.name,
+          status,
+          text: `${target.called} ${name}${status ? ` (${status})` : ''}`,
           signers: signers.length > 0 ? fitting('Its signers', signers.map((signer) => `${quoted(signer.name ?? '', 30)} ${cut(plain(signer.status ?? ''), 20)}`))[0] : '',
         };
       }
       why = `ZapSign answered ${response.status}`;
+      missing = response.status === 404;
     } catch {
       why = 'ZapSign did not answer';
     }
-    return { text: `${target.called} ${target.token} (its name could not be read: ${why})` };
+    return { missing, text: `${target.called} ${target.token} (its name could not be read: ${why})` };
   }
 
   // The full answer, for the user: one line per call in the day's file of this environment.
@@ -698,60 +852,133 @@ function createServer({
 
   // A webhook is deleted by the id ZapSign gives when it is created, and nothing lists
   // webhooks. So each created webhook's id goes into webhooks.jsonl, whose name is not a date
-  // and so outlives the 30-day pruning: one line per webhook, the id always recoverable.
-  function rememberWebhook(body) {
-    const id = body !== null && typeof body === 'object' ? body.id : undefined;
-    if (id === undefined || id === null) return '\n\nZapSign returned no id for this webhook; without one it cannot be deleted later.';
-    const dir = path.join(logRoot, settings.logDir);
-    const file = path.join(dir, 'webhooks.jsonl');
+  // and so outlives the 30-day pruning: one line per webhook, the id always recoverable, and one
+  // more when it is deleted here. Null when the line was kept, else why it was not.
+  const registry = path.join(logRoot, settings.logDir, 'webhooks.jsonl');
+  function register(line) {
+    const dir = path.dirname(registry);
     try {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       fs.chmodSync(dir, 0o700);
-      fs.appendFileSync(file, `${JSON.stringify({ time: now().toISOString(), id, url: body.url, type: body.type })}\n`, { mode: 0o600 });
-      return `\n\nWebhook id ${id} saved to the user's webhook registry — delete it later with delete_webhook { "id": ${id} }.`;
+      // A last line cut short, as a full disk leaves it, would take this one with it.
+      const kept = fs.existsSync(registry) ? fs.readFileSync(registry) : Buffer.alloc(0);
+      const start = kept.length > 0 && kept.at(-1) !== 10 ? '\n' : '';
+      fs.appendFileSync(registry, `${start}${JSON.stringify({ time: now().toISOString(), ...line })}\n`, { mode: 0o600 });
+      return null;
     } catch (error) {
-      return `\n\nWebhook id ${id} could NOT be saved to the registry (${error.code || error.name}); write it down to be able to delete it later.`;
+      return error.code || error.name;
     }
+  }
+  function rememberWebhook(body) {
+    const id = isObject(body) ? body.id : undefined;
+    if (id === undefined || id === null) return '\n\nZapSign returned no id for this webhook; without one it cannot be deleted later.';
+    const why = register({ id, url: body.url, type: body.type });
+    return why === null
+      ? `\n\nWebhook id ${id} saved to the user's webhook registry — delete it later with delete_webhook { "id": ${id} }.`
+      : `\n\nWebhook id ${id} could NOT be saved to the registry (${why}); write it down to be able to delete it later.`;
+  }
+  function forgetWebhook(id) {
+    const why = register({ id, deleted: true });
+    return why === null ? '' : `\n\nWebhook ${id} was deleted, but that could not be written in the user's webhook registry (${why}): list_created_webhooks will still show it.`;
+  }
+  // The registry, one row per webhook in the order they were created. The query of a URL may hold
+  // a secret, as may a user and password in it: the row says neither.
+  function listCreatedWebhooks() {
+    let text = '';
+    try {
+      text = fs.readFileSync(registry, 'utf8');
+    } catch (error) {
+      if (error.code !== 'ENOENT') return failure(`The user's webhook registry could not be read (${error.code || error.name}).`);
+    }
+    const rows = new Map();
+    let unread = 0;
+    for (const line of text.split('\n')) {
+      if (line.trim() === '') continue;
+      let kept;
+      try {
+        kept = JSON.parse(line);
+      } catch { /* counted below */ }
+      if (!isObject(kept) || kept.id === undefined) {
+        unread += 1;
+        continue;
+      }
+      const id = String(kept.id);
+      if (kept.deleted === true) {
+        if (rows.has(id)) rows.get(id).deleted_at = kept.time;
+        continue;
+      }
+      let url = null;
+      try {
+        const { origin, pathname } = new URL(kept.url);
+        url = `${origin}${pathname}`;
+      } catch { /* a URL that cannot be read is not shown */ }
+      rows.set(id, { id: kept.id, type: kept.type ?? null, url, created_at: kept.time });
+    }
+    const only = 'These are only the webhooks created with this server on this computer. ZapSign has no request that lists webhooks: the others, and whether ZapSign still calls these, are seen in its panel.';
+    const missing = unread > 0
+      ? `\n\n${count(unread, 'line')} of the user's webhook registry could not be read: ${unread === 1 ? 'it' : 'each'} may be a webhook that is not listed here, or the mark that one was deleted.`
+      : '';
+    if (rows.size === 0) {
+      const none = unread > 0 ? `No webhook could be read in the user's webhook registry of ${environment}, on this computer.` : `No webhook has been created with this server in ${environment}, on this computer.`;
+      return { content: [{ type: 'text', text: `${none} ZapSign has no request that lists webhooks: any other is seen in its panel.${missing}` }] };
+    }
+    return { content: [{ type: 'text', text: `${JSON.stringify([...rows.values()], null, 2)}\n\n${only}${missing}` }] };
   }
 
   async function callTool(params, requestId, who = session) {
-    const tool = TOOLS.find((candidate) => candidate.name === params.name);
+    const tool = toolNamed(params.name);
     if (!tool) return failure(`There is no tool '${params.name}' here.`);
     if (!offered(tool, who)) {
-      if (settings.readOnly) return failure(`${tool.name} changes something at ZapSign, and this ${environment} server is read-only; only the reads are available.`);
-      const why = `${tool.name} must be approved by the user, so it is offered only to a client that can ask them: one that shows forms (MCP elicitation), as Claude Code, VS Code and Cursor do. This client did not say it can.`;
-      // A modern client is told, as the protocol has it, which capability it did not declare.
-      if (who.modern) throw new ProtocolError(-32021, why, { requiredCapabilities: { elicitation: { form: {} } } });
-      return failure(why);
+      if (settings.readOnly) return failure(`${tool.name} is not a read, and this ${environment} server is read-only; only the reads are available.`);
+      return cannotAsk(tool.name, who);
     }
     const args = params.arguments === undefined ? {} : params.arguments;
     const wrong = problem(tool, args);
     if (wrong) return failure(`${tool.name}: ${wrong}.`);
+    if (tool.local) return localCalls[tool.name](tool, args, { params, requestId, who });
     const file = args.file_path === undefined ? undefined : fileOf(tool, args.file_path);
     if (file && file.wrong) return failure(`${tool.name}: ${file.wrong}.`);
 
     const key = keyNow();
-    if (!key) {
-      return failure(`There is no key for ${environment}. Set ${settings.variable} in this server's environment, or on macOS store it once in the Keychain with: security add-generic-password -s ${settings.keychain} -a "$USER" -w`);
-    }
-    // The user approves this very call in a form before it leaves, the copy below included. Only
-    // the name of what it acts on is read before, to say it in the form.
+    if (!key) return noKey();
+    // The user approves this very call in a form before it leaves, the copy kept before a change
+    // included. Only the name of what it acts on is read before, to say it in the form.
     if (asks(tool) && !asksByItself(who)) {
       const sumUp = async () => {
         const target = targetOf(args);
         return summaryOf(tool, args, file, target, target ? await lookUp(target, key) : null, settings, environment);
       };
-      const refused = who.modern ? await approvalInRetry(tool, args, file, sumUp, params, who) : await approval(tool, sumUp, params, requestId);
+      const refused = await approvalOf(tool, args, file && file.digest, sumUp, params, requestId, who);
       if (refused) return refused;
     }
+    const sent = await perform(tool, args, file, key);
+    if (sent.state !== 'answered') return failure(sent.kept ? `${sent.said}\n\n${sent.kept.note}` : sent.said);
+    return taskFor(tool, args, sent, who) || deliver(tool, args, sent.status, sent.text, sent.extra);
+  }
+  const noKey = () => failure(`There is no key for ${environment}. Set ${settings.variable} in this server's environment, or on macOS store it once in the Keychain with: security add-generic-password -s ${settings.keychain} -a "$USER" -w`);
+  // A write that must be approved, called by a client that cannot ask the user. A modern client is
+  // told, as the protocol has it, which capability it did not declare.
+  function cannotAsk(name, who) {
+    const why = `${name} must be approved by the user, so it is offered only to a client that can ask them: one that shows forms (MCP elicitation), as Claude Code, VS Code and Cursor do. This client did not say it can.`;
+    if (who.modern) throw new ProtocolError(-32021, why, { requiredCapabilities: { elicitation: { form: {} } } });
+    return failure(why);
+  }
+  const approvalOf = (tool, args, digest, sumUp, params, requestId, who) => (
+    who.modern ? approvalInRetry(tool, args, digest, sumUp, params, who) : approval(tool, sumUp, params, requestId));
 
+  // Sends one call that nothing keeps from leaving any more, the copy of what it changes first.
+  // `state` says how it went: `answered`, with ZapSign's answer still to be delivered; else with
+  // what to tell the agent (`said`): `unsent`, when nothing left, or `lost`, when it left and got
+  // no answer, with its entry of the log (`kept`). `also` are fields its lines there carry besides.
+  async function perform(tool, args, file, key, also = {}) {
     const search = new URLSearchParams();
     for (const name of Object.keys(tool.query)) {
       if (args[name] !== undefined) search.set(name, String(args[name]));
     }
     const query = search.toString();
     const url = `${settings.host}${routeOf(tool, args)}${query ? `?${query}` : ''}`;
-    // The file read above is the one that goes, so what the user approved is what is sent.
+    // The file read before the user was asked is the one that goes, so what they approved is what
+    // is sent.
     let payload = args.body;
     if (tool.upload) {
       payload = new FormData();
@@ -764,19 +991,21 @@ function createServer({
     const extra = {
       ...(reads(tool) || asks(tool) ? {} : { asked: false }),
       ...(file ? { file: { bytes: file.data.length, sha256: file.digest } } : {}),
+      ...also,
     };
 
     // A change to a document, its groups, a signer or a template waits for a copy of how it
     // stands now, kept in a line of its own before the change leaves. Kept only with the result,
     // it would be lost exactly when the log cannot be written, with the change already made.
     if (tool.backup) {
-      const reader = TOOLS.find((candidate) => candidate.name === tool.backup);
+      const unsent = (why) => ({ state: 'unsent', said: `${tool.name}: ${why}, so nothing was sent.` });
+      const reader = toolNamed(tool.backup);
       let copy;
       try {
         const response = await send('GET', `${settings.host}${routeOf(reader, args)}`, key);
         copy = { status: response.status, text: withoutKey(await response.text()) };
       } catch (error) {
-        return failure(`${tool.name}: what it would change could not be read first (${withoutKey(error.message)}), so nothing was sent.`);
+        return unsent(`what it would change could not be read first (${withoutKey(error.message)})`);
       }
       let response;
       try {
@@ -785,39 +1014,439 @@ function createServer({
         response = undefined;
       }
       if (!(copy.status >= 200 && copy.status < 300) || response === undefined) {
-        return failure(`${tool.name}: what it would change could not be read first (ZapSign answered ${copy.status}${response === undefined ? ', not JSON,' : ''} to ${reader.name}), so nothing was sent.`);
+        return unsent(`what it would change could not be read first (ZapSign answered ${copy.status}${response === undefined ? ', not JSON,' : ''} to ${reader.name})`);
       }
       extra.before = { tool: reader.name, status: copy.status, response };
       const copyKept = record(tool.name, args, null, null, { ...extra, sent: false });
-      if (copyKept.id === null) {
-        return failure(`${tool.name}: the copy of what it would change could not be saved to the user's log (${copyKept.why}), so nothing was sent.`);
-      }
+      if (copyKept.id === null) return unsent(`the copy of what it would change could not be saved to the user's log (${copyKept.why})`);
     }
 
-    let status;
-    let text;
     try {
       const response = await send(tool.method, url, key, payload);
-      status = response.status;
-      text = withoutKey(await response.text());
+      return { state: 'answered', status: response.status, text: withoutKey(await response.text()), extra };
     } catch (error) {
       const why = withoutKey(error.message);
-      if (reads(tool)) return failure(`ZapSign (${environment}) could not be asked: ${why}`);
+      if (reads(tool)) return { state: 'unsent', said: `ZapSign (${environment}) could not be asked: ${why}` };
       // A write that got no answer may already have left: it is kept, so nobody sends it
       // again without looking first.
       const kept = record(tool.name, args, null, why, extra);
-      return failure(`${tool.name} got no answer from ZapSign (${environment}): ${why}. It may have reached ZapSign all the same: check with a read before sending it again.\n\n${kept.note}`);
+      return { state: 'lost', kept, said: `${tool.name} got no answer from ZapSign (${environment}): ${why}. It may have reached ZapSign all the same: check with a read before sending it again.` };
     }
-    return taskFor(tool, args, status, text, extra, who) || deliver(tool, args, status, text, extra);
   }
 
-  // An answer of ZapSign, kept whole for the user and filtered for the agent.
-  function deliver(tool, args, status, text, extra = {}) {
+  // One document as ZapSign gives it (`document`), or why it could not be read (`error`), with the
+  // entry of the log that keeps the whole answer (`id`), or why none does (`why`).
+  async function readDocument(tool, docToken, key) {
+    let status = null;
+    let text;
+    try {
+      const response = await send('GET', `${settings.host}${routeOf(toolNamed('get_document'), { doc_token: docToken })}`, key);
+      status = response.status;
+      text = without(key)(await response.text());
+    } catch (error) {
+      return { error: `ZapSign did not answer (${without(key)(error.message)})` };
+    }
+    let document;
+    try {
+      document = JSON.parse(text);
+    } catch { /* kept as the text it is */ }
+    const { id, why } = record(tool.name, { doc_token: docToken }, status, document ?? text);
+    if (status !== 200) return { error: `ZapSign answered ${status}`, id, why };
+    return isObject(document) ? { document, id, why } : { error: 'ZapSign answered 200 with something that is not a document', id, why };
+  }
+  // The token of the envelope an extra document is of, or null.
+  const envelopeOf = (document) => (typeof document.parent_doc_token === 'string' && document.parent_doc_token !== '' ? document.parent_doc_token : null);
+
+  // The state of many documents, each read once and kept whole in the log, told in a line each.
+  const DOCUMENT_STATE = ['token', 'open_id', 'name', 'status', 'deleted', 'created_at', 'last_update_at', 'date_limit_to_sign', 'deleted_at'];
+  const only = (from, names) => Object.fromEntries(names.filter((name) => from[name] !== undefined && from[name] !== null).map((name) => [name, from[name]]));
+  async function documentsStatus(tool, args, { params }) {
+    const key = keyNow();
+    if (!key) return noKey();
+    const reading = new Map();
+    const readOnce = (docToken) => {
+      if (!reading.has(docToken)) reading.set(docToken, readDocument(tool, docToken, key));
+      return reading.get(docToken);
+    };
+    const say = progressOf(params);
+    const tokens = [...new Set(args.doc_tokens)];
+    let done = 0;
+    const rows = await pooled(tokens, AT_ONCE, async (docToken) => {
+      const { document, error, id, why } = await readOnce(docToken);
+      let row = { token: docToken, error };
+      const parent = document && envelopeOf(document);
+      if (parent) {
+        // An extra document says neither its status nor its signers: those are its envelope's.
+        const envelope = new RegExp(TOKEN).test(parent) ? await readOnce(parent) : { error: 'its token is not one' };
+        row = {
+          token: docToken, ...only(document, ['name']),
+          extra_document_of: envelope.document ? { token: parent, ...only(envelope.document, DOCUMENT_STATE) } : { token: parent, error: envelope.error },
+        };
+      } else if (document) {
+        const signers = Array.isArray(document.signers) ? document.signers.filter(isObject) : [];
+        row = { token: docToken, ...only(document, DOCUMENT_STATE), signers: signers.map((signer) => only(signer, ['token', 'status', 'signed_at'])) };
+      }
+      done += 1;
+      if (say) say(`${done} of ${tokens.length} documents read`);
+      return { failed: !document, kept: Boolean(id), lost: Boolean(why), text: JSON.stringify({ ...filter(row), ...(id ? { log_entry: id } : {}), ...(why ? { not_kept: why } : {}) }) };
+    });
+    const lost = rows.some((row) => row.lost);
+    const note = rows.some((row) => row.kept)
+      ? `The full answers are kept in the user's log, each in the entry its log_entry names.${lost ? ' Those with not_kept could not be saved there.' : ''}`
+      : lost && "The full answers could not be saved to the user's log.";
+    const text = `[\n${rows.map((row) => row.text).join(',\n')}\n]${note ? `\n\n${note}` : ''}`;
+    return rows.every((row) => row.failed) ? failure(text) : { content: [{ type: 'text', text }] };
+  }
+
+  // Several calls of one write with a single approval, which is for that very list: every call is
+  // checked before the user is asked, the form shows them all, and they go one by one, each with
+  // the copy it keeps and a line of the log of its own, until one fails or its answer cannot be kept.
+  async function repeatWrite(tool, args, { params, requestId, who }) {
+    const { calls } = args;
+    const repeated = toolNamed(args.tool);
+    const wrongly = (why) => failure(`${tool.name}: ${why}. Nothing was sent.`);
+    if (!repeated) return wrongly(`there is no tool '${cut(plain(args.tool), 60)}' here`);
+    if (reads(repeated)) return wrongly(`${repeated.name} only reads, and a read needs no approval: call it once for each`);
+    if (repeated.local || repeated.alreadyMany) return wrongly(`${repeated.name} cannot be repeated: call it on its own`);
+    if (asks(repeated) && !confirmsInForm(who)) return cannotAsk(`${tool.name} of ${repeated.name}`, who);
+    const files = [];
+    const wrong = [];
+    const first = new Map();
+    for (const [i, one] of calls.entries()) {
+      let why = problem(repeated, one);
+      if (!why && one.file_path !== undefined) {
+        files[i] = fileOf(repeated, one.file_path);
+        why = files[i].wrong;
+      }
+      const same = canonical(one);
+      if (why) wrong.push(`call ${i + 1}: ${why}`);
+      else if (first.has(same)) wrong.push(`calls ${first.get(same) + 1} and ${i + 1} are the same`);
+      else first.set(same, i);
+    }
+    if (wrong.length > 0) return wrongly(wrong.join('; '));
+    const key = keyNow();
+    if (!key) return noKey();
+
+    if (asks(repeated)) {
+      const sumUp = async () => {
+        const targets = calls.map(targetOf);
+        const names = new Map(targets.filter(Boolean).map((target) => [target.token, target]));
+        await pooled([...names], AT_ONCE, async ([id, target]) => { names.set(id, await lookUp(target, key)); });
+        const found = targets.map((target) => target && names.get(target.token));
+        const missing = found.flatMap((it, i) => (it && it.missing ? [`call ${i + 1}: ZapSign has no ${targets[i].called.toLowerCase()} ${targets[i].token}`] : []));
+        if (missing.length > 0) return { wrong: wrongly(missing.join('; ')) };
+        const means = [
+          repeated.destructive ? 'DESTRUCTIVE.' : '', repeated.billed ? 'Billed.' : '', repeated.notifies || asksToTell(calls) ? 'Messages people.' : '',
+        ].filter(Boolean);
+        const head = (many) => [`Send ${many} × ${repeated.name} to ZapSign ${settings.live ? 'PRODUCTION' : environment}?`, ...means];
+        let form;
+        for (const folderRead of foldersIn(calls)) {
+          form = formOfMany(head, calls.map((one, i) => callIn(one, files[i], targets[i], found[i], folderRead)));
+          if (form.fits === undefined) break;
+        }
+        const { message, fits, alike, twice } = form;
+        if (message) return message;
+        if (twice) return { wrong: wrongly(`two different fields would read as '${twice}' in the form, so the user could not tell which one is sent: take out the one that ${repeated.name} does not take, or send each call on its own`) };
+        if (alike) return { wrong: wrongly(`calls ${alike[0] + 1} and ${alike[1] + 1} would read the same in the form, so the user could not tell them apart: send one of them on its own`) };
+        return { wrong: wrongly(fits > 1
+          ? `the user must see every call whole in one form, and only the first ${fits} fit: send them in lots of about that many`
+          : `the user must see every call whole in one form, and not even two fit: send them one at a time with ${repeated.name}`) };
+      };
+      const digests = files.filter(Boolean).map((file) => file.digest).join(' ');
+      const refused = await approvalOf(tool, args, digests, sumUp, params, requestId, who);
+      if (refused) return refused;
+    }
+
+    const say = progressOf(params);
+    const told = [];
+    let done = 0;
+    let stopped = '';
+    let saved = 0;
+    let unkept = null;
+    let cancelled = false;
+    if (requestId !== undefined) running.set(requestId, () => { cancelled = true; });
+    for (const [i, one] of calls.entries()) {
+      if (cancelled) break;
+      const sent = await perform(repeated, one, files[i], key, { repeat: { call: i + 1, of: calls.length } });
+      const { fine, said, kept } = sent.state === 'answered' ? receive(repeated, one, sent.status, sent.text, sent.extra, 0) : sent;
+      const entry = kept ? ` (${kept.id === null ? `not kept in the user's log: ${kept.why}` : `log entry ${kept.id}`})` : '';
+      told.push(`call ${i + 1}: ${said}${entry}`);
+      if (say) say(`${i + 1} of ${calls.length} sent`);
+      if (fine) done += 1;
+      else stopped = { answered: 'failed', lost: 'got no answer and may have arrived', unsent: 'could not be sent' }[sent.state];
+      if (kept && kept.id !== null) saved += 1;
+      else if (kept) unkept = kept.why;
+      // Without its answer in the log the user has nothing to go back to, so no other is sent.
+      if (!fine || unkept !== null) break;
+    }
+    running.delete(requestId);
+    const report = reportOf({ name: repeated.name, of: calls.length, told, done, stopped, unkept, kept: saved, cancelled });
+    return report.fine ? { content: [{ type: 'text', text: report.text }] } : failure(report.text);
+  }
+
+  // The folder a download goes to, as the system knows it, or what keeps it from being one.
+  function folderOf(asked) {
+    if (!path.isAbsolute(asked)) return { wrong: 'the folder must be given by its absolute path' };
+    let folder;
+    try {
+      folder = fs.realpathSync.native(asked);
+      if (!fs.statSync(folder).isDirectory()) return { wrong: 'that path is not a folder' };
+    } catch {
+      return { wrong: 'there is no such folder' };
+    }
+    try {
+      fs.accessSync(folder, fs.constants.W_OK | fs.constants.X_OK);
+    } catch {
+      return { wrong: 'that folder cannot be written in' };
+    }
+    let log = logRoot;
+    try {
+      log = fs.realpathSync.native(logRoot);
+    } catch { /* nothing has been kept yet */ }
+    const within = path.relative(log, folder);
+    if (within === '' || !(within === '..' || within.startsWith(`..${path.sep}`) || path.isAbsolute(within))) return { wrong: 'that folder is of the log, which is not for the agent' };
+    return { folder };
+  }
+
+  // The PDFs of some documents, brought to a folder of this computer one by one. What comes is not
+  // filtered, so the user approves it knowing that. It is this process that does the work: a client
+  // that follows tasks gets one at once, and any other waits.
+  async function downloadDocuments(tool, args, { params, requestId, who }) {
+    const { folder, wrong } = folderOf(args.folder);
+    if (wrong) return failure(`${tool.name}: ${wrong}. Nothing was downloaded.`);
+    const key = keyNow();
+    if (!key) return noKey();
+    const tokens = [...new Set(args.doc_tokens)];
+    const { version = 'signed', include_extras: extras = true } = args;
+    if (asks(tool)) {
+      const sumUp = async () => {
+        const found = await pooled(tokens, AT_ONCE, (docToken) => lookUp({ called: 'Document', reader: 'get_document', token: docToken }, key));
+        const names = found.map((it, i) => it.name ?? `${tokens[i]} (${it.missing ? 'not found' : 'name not read'})`);
+        return [
+          `Download ${count(tokens.length, 'document')} (${version}, ${extras ? 'with their extras' : 'without extras'}) from ZapSign ${settings.live ? 'PRODUCTION' : environment}?`,
+          `Into ${ends(folder, 20, 45)}`,
+          'The agent will be able to read the PDFs whole, personal data included.',
+          ...fitting('Documents', names),
+        ].join('\n');
+      };
+      const refused = await approvalOf(tool, args, folder, sumUp, params, requestId, who);
+      if (refused) return refused;
+    }
+    const job = newDownload(tool, args, { tokens, folder, version, extras, key });
+    if (who.tasks && keepAsTask(job)) {
+      job.run();
+      return { resultType: 'task', ...toldHere(job) };
+    }
+    const say = progressOf(params);
+    job.onStep = () => { if (say) say(howFar(job)); };
+    const ticker = say && setInterval(job.onStep, progressMs);
+    if (ticker) ticker.unref();
+    if (requestId !== undefined) running.set(requestId, () => job.stop());
+    await job.run();
+    clearInterval(ticker);
+    running.delete(requestId);
+    if (job.status === 'completed') return job.result;
+    return failure(job.status === 'cancelled' ? `The download was cancelled. ${whatCame(job)}` : job.message);
+  }
+
+  // The downloads this process is at, and the tasks among them that a client may still ask about.
+  const downloading = new Set();
+  const jobs = new Map();
+  const notes = taskNotes(path.join(logRoot, settings.logDir, 'tasks'), LOG_DAYS);
+  const howFar = (job) => `${job.done} of ${job.of} documents done`;
+  const savedBy = (job) => (job.saved.length > 0 ? `Files saved before: ${job.saved.join(', ')}, in ${job.folder}.` : 'No file had been saved.');
+
+  function newDownload(tool, args, { tokens, folder, version, extras, key }) {
+    const halt = new AbortController();
+    const rows = [];
+    // `part` is the file on its way, under the name it has until it is whole.
+    const job = { tool, folder, of: tokens.length, done: 0, saved: [], part: null, status: 'working', rows, onStep: () => {} };
+    job.stop = (status = 'cancelled', why = 'Cancelled.') => {
+      if (job.status !== 'working') return;
+      Object.assign(job, { status, message: `${why} ${savedBy(job)}` });
+      halt.abort(new Error(why));
+      if (job.part) fs.rmSync(job.part, { force: true });
+    };
+
+    // A document just read, since the links it brings lapse.
+    const read = new Map();
+    const fresh = async (docToken) => {
+      const held = read.get(docToken);
+      if (held && now().getTime() - held.at <= LINK_MS) return held.it;
+      const it = await readDocument(tool, docToken, key);
+      read.set(docToken, { at: now().getTime(), it });
+      return it;
+    };
+    const signedIn = (document) => {
+      const signers = document && Array.isArray(document.signers) ? document.signers.filter(isObject) : [];
+      return signers.length > 0 ? { signed: `${signers.filter((signer) => signer.status === 'signed').length} of ${signers.length}` } : {};
+    };
+    // One file: of the document itself, or of the extra it brings with that token.
+    const bring = async (docToken, extra) => {
+      const { document, error } = await fresh(docToken);
+      const it = document && (extra === undefined ? document : (Array.isArray(document.extra_docs) ? document.extra_docs : []).find((one) => isObject(one) && one.token === extra));
+      if (!it) return { token: extra ?? docToken, error: error ?? 'its envelope no longer has it' };
+      const fileToken = extra ?? docToken;
+      const parent = extra === undefined ? envelopeOf(document) : docToken;
+      const envelope = extra === undefined && parent && new RegExp(TOKEN).test(parent) ? (await fresh(parent)).document : document;
+      const row = { ...filter({ token: fileToken, ...only(it, ['name']) }), ...(parent ? { extra_document_of: parent } : {}) };
+      if (typeof fileToken !== 'string' || !new RegExp(TOKEN).test(fileToken)) return { ...row, error: 'its token is not one, so its file could not be named by it' };
+      const name = `${fileToken}-${version}.pdf`;
+      if (job.saved.includes(name)) return null;
+      const link = it[`${version}_file`];
+      if (typeof link !== 'string' || link === '') return { ...row, error: `ZapSign gives no ${version} file for it now (${version}_file is null)` };
+      if (halt.signal.aborted) throw halt.signal.reason;
+      job.part = path.join(folder, `.${name}.${crypto.randomBytes(4).toString('hex')}.part`);
+      job.keep();
+      try {
+        const file = await saveFile({ fetch, link, host: FILES_HOST, folder, name, part: job.part, signal: halt.signal, mostBytes });
+        job.saved.push(name);
+        return { ...row, ...file, ...signedIn(envelope) };
+      } catch (failed) {
+        if (halt.signal.aborted) throw failed;
+        return { ...row, error: failed instanceof NotSaved ? failed.message : `it could not be saved (${failed.code || failed.name})` };
+      } finally {
+        job.part = null;
+      }
+    };
+    // Only a task keeps how it goes: what is not kept is known by the call that waits for it.
+    job.keep = () => {
+      if (!job.taskId) return;
+      try {
+        notes.save(job.taskId, only(job, ['owner', 'status', 'folder', 'of', 'done', 'saved', 'part', 'message', 'result']));
+      } catch { /* it was kept when it began, and goes on */ }
+    };
+    job.run = async () => {
+      downloading.add(job);
+      try {
+        for (const docToken of tokens) {
+          const { document } = await fresh(docToken);
+          const inside = extras && document && !envelopeOf(document) && Array.isArray(document.extra_docs) ? document.extra_docs.filter(isObject).map((extra) => extra.token) : [];
+          for (const extra of [undefined, ...inside]) {
+            if (halt.signal.aborted) throw halt.signal.reason;
+            const row = await bring(docToken, extra);
+            if (row) rows.push(row);
+          }
+          job.done += 1;
+          job.keep();
+          job.onStep();
+        }
+        job.result = resultOf(job, args);
+        job.status = 'completed';
+      } catch (error) {
+        if (job.status === 'working') {
+          job.status = 'failed';
+          job.message = `The download stopped (${error.code || error.name}). ${savedBy(job)}`;
+        }
+      } finally {
+        downloading.delete(job);
+        job.keep();
+      }
+    };
+    return job;
+  }
+  // What a download brought, file by file.
+  function whatCame({ rows, folder }) {
+    const saved = rows.filter((row) => row.path).length;
+    const head = saved === 0 ? 'No file was saved.' : `${count(saved, 'file')} saved in ${folder}${saved < rows.length ? `; ${rows.length - saved} not` : ''}.`;
+    return rows.length === 0 ? head : `${head}\n\n[\n${rows.map((row) => JSON.stringify(row)).join(',\n')}\n]`;
+  }
+  function resultOf(job, args) {
+    const kept = record(job.tool.name, args, undefined, job.rows, { ...(asks(job.tool) ? {} : { asked: false }), ...(job.taskId ? { task: job.taskId } : {}) });
+    const text = [
+      whatCame(job),
+      'signed is how many signers had signed, of all of them, when the file was asked for. A signed file may lack a signature that ZapSign has already: the check-signed-pdf skill says how to tell. The PDFs hold personal data: do not copy it into what you answer.',
+      kept.id === null ? `This could not be saved to the user's log (${kept.why}).` : `Kept in the user's log, entry ${kept.id}.`,
+    ].join('\n\n');
+    return job.saved.length > 0 ? { content: [{ type: 'text', text }] } : failure(text);
+  }
+
+  // Makes a download a task: null when its notes cannot be kept, since a restart would then lose it.
+  function keepAsTask(job) {
+    job.started = now();
+    job.owner = { pid: process.pid, at: Date.now() };
+    job.taskId = tasks.taskId(job.tool.name, crypto.randomBytes(8).toString('hex'), job.started);
+    try {
+      notes.save(job.taskId, only(job, ['owner', 'status', 'folder', 'of', 'done', 'saved']));
+      notes.prune(job.started);
+    } catch {
+      job.taskId = undefined;
+      return null;
+    }
+    remember(job);
+    return job;
+  }
+  // What an ended one said is also in its notes, so only so many stay at hand.
+  function remember(job) {
+    for (const [id, held] of jobs) if (jobs.size >= 50 && held.status !== 'working') jobs.delete(id);
+    jobs.set(job.taskId, job);
+  }
+  // Whether the process that wrote a note still runs. This one knows its own downloads, so a note
+  // with its number that it does not know is of an earlier one; and a note older than the last start
+  // of the computer (give or take a minute) is of a process whose number another one may have now. A
+  // system may not say when it started, as in some sandboxes: then only the number tells.
+  function startedAt() {
+    try {
+      return Date.now() - os.uptime() * 1000;
+    } catch {
+      return 0;
+    }
+  }
+  function runs(owner) {
+    if (!isObject(owner) || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || owner.pid === process.pid) return false;
+    if (!(owner.at > startedAt() - 60 * 1000)) return false;
+    try {
+      process.kill(owner.pid, 0);
+      return true;
+    } catch (error) {
+      return error.code === 'EPERM';
+    }
+  }
+  // The task of that name that this process does or did, or what its notes say of it: another
+  // session may be at it now. One that had not ended when its process did never will, and what it
+  // left half way goes.
+  function jobOf(task) {
+    if (jobs.has(task.taskId)) return jobs.get(task.taskId);
+    const left = notes.load(task.taskId);
+    if (!isObject(left) || !Array.isArray(left.saved)) return null;
+    const job = { ...left, taskId: task.taskId, started: task.started, stop: () => {} };
+    if (job.status === 'working' && runs(left.owner)) return { ...job, elsewhere: true };
+    if (job.status === 'working') {
+      const { part } = job;
+      if (typeof part === 'string' && path.dirname(part) === job.folder && /^\..*\.part$/.test(path.basename(part))) fs.rmSync(part, { force: true });
+      Object.assign(job, { status: 'failed', part: null, message: `The server was restarted before the download ended. ${savedBy(job)} Ask again for the others.` });
+      try {
+        notes.save(job.taskId, only(job, ['status', 'folder', 'of', 'done', 'saved', 'message']));
+      } catch { /* it will be found the same the next time */ }
+    }
+    remember(job);
+    return job;
+  }
+  function toldHere(job) {
+    const said = tasks.told(job, job.status, job.status === 'working' ? `${howFar(job)}${job.elsewhere ? ', by another session of this server: only that one can cancel it' : ''}` : job.message, now());
+    return {
+      ...said, pollIntervalMs: HERE_POLL_MS,
+      ...(job.status === 'completed' ? { result: job.result } : {}),
+      ...(job.status === 'failed' ? { error: { code: -32603, message: job.message } } : {}),
+    };
+  }
+
+  // What the tools that are not one request do, by their name.
+  const localCalls = {
+    get_documents_status: documentsStatus,
+    list_created_webhooks: listCreatedWebhooks,
+    repeat_write: repeatWrite,
+    download_documents: downloadDocuments,
+  };
+
+  // An answer of ZapSign, kept whole for the user (`kept`) and filtered for the agent (`said`), and
+  // whether what was asked was done (`fine`).
+  function receive(tool, args, status, text, extra = {}, indent = 2) {
     const fine = status >= 200 && status < 300;
+    // Whatever a 2xx says, the webhook is gone.
+    const gone = fine && tool.name === 'delete_webhook' && isObject(args.body) ? forgetWebhook(args.body.id) : '';
     if (text.trim() === '') {
-      const kept = record(tool.name, args, status, null, extra);
-      const said = `ZapSign (${environment}) answered ${status} with no content.\n\n${kept.note}`;
-      return fine ? { content: [{ type: 'text', text: said }] } : failure(said);
+      return { fine, said: `ZapSign (${environment}) answered ${status} with no content.${gone}`, kept: record(tool.name, args, status, null, extra) };
     }
     let body;
     try {
@@ -825,15 +1454,19 @@ function createServer({
     } catch {
       const kept = record(tool.name, args, status, text, extra);
       // A CSV is the answer of a tool that asks for one: its documented columns are shown.
-      if (tool.csv && fine) return { content: [{ type: 'text', text: `${filterCsv(text)}\n\n${kept.note}` }] };
+      if (tool.csv && fine) return { fine, said: filterCsv(text), kept };
       // Any other text is not shown. A 2xx still means it was done: a write is not to be sent again.
-      const said = `ZapSign (${environment}) answered ${status} with something that is not JSON.\n\n${kept.note}`;
-      return fine ? { content: [{ type: 'text', text: said }] } : failure(said);
+      return { fine, said: `ZapSign (${environment}) answered ${status} with something that is not JSON.${gone}`, kept };
     }
     const kept = record(tool.name, args, status, body, extra);
-    if (!fine) return failure(`ZapSign (${environment}) answered ${status}: ${JSON.stringify(filter(body, { error: true }))}\n\n${kept.note}`);
-    const note = tool.name === 'create_webhook' ? rememberWebhook(body) : '';
-    return { content: [{ type: 'text', text: `${JSON.stringify(filter(body), null, 2)}${note}\n\n${kept.note}` }] };
+    if (!fine) return { fine, said: `ZapSign (${environment}) answered ${status}: ${JSON.stringify(filter(body, { error: true }))}`, kept };
+    const note = tool.name === 'create_webhook' ? rememberWebhook(body) : gone;
+    return { fine, said: `${JSON.stringify(filter(body), null, indent)}${note}`, kept };
+  }
+  function deliver(tool, args, status, text, extra) {
+    const { fine, said, kept } = receive(tool, args, status, text, extra);
+    const whole = `${said}\n\n${kept.note}`;
+    return fine ? { content: [{ type: 'text', text: whole }] } : failure(whole);
   }
 
   // Tasks: work that ZapSign goes on with after it answers (`task` in TOOLS). A client that said
@@ -843,7 +1476,7 @@ function createServer({
   // for a finished task neither asks ZapSign nor writes to the log again.
   const dropped = new Set();
   const finished = new Map();
-  function taskFor(tool, args, status, text, extra, who) {
+  function taskFor(tool, args, { status, text, extra }, who) {
     if (!tool.task || !who.tasks || status < 200 || status >= 300) return null;
     let body;
     try {
@@ -856,7 +1489,7 @@ function createServer({
     const taskId = typeof id === 'string' && id !== '' ? tasks.taskId(tool.name, id, started) : null;
     if (!taskId || tool.task.ended.includes(body.status)) return null;
     record(tool.name, args, status, body, { ...extra, task: taskId });
-    return { resultType: 'task', ...tasks.told({ taskId, started }, 'working', `ZapSign is working on ${id}; ${tool.task.reader} reads it at any time.`, started) };
+    return { resultType: 'task', ...tasks.told({ taskId, started }, 'working', `ZapSign is working on ${id}, which takes minutes; ${tool.task.reader} reads it at any time.`, started) };
   }
   // The task a client names. Its id is read, never trusted: it can only lead to a read.
   function taskOf(params, who) {
@@ -864,18 +1497,22 @@ function createServer({
       throw new ProtocolError(-32021, 'This client did not say it can follow tasks', { requiredCapabilities: { extensions: { [tasks.EXTENSION]: {} } } });
     }
     const task = tasks.partsOf(params.taskId);
+    // One whose work is of this process, not of ZapSign.
+    const here = task && LOCAL_TOOLS.some((candidate) => candidate.name === task.tool && candidate.runsHere) ? jobOf(task) : null;
+    if (here) return { ...task, here };
     const tool = task && TOOLS.find((candidate) => candidate.name === task.tool && candidate.task);
-    if (!tool || problem(TOOLS.find((candidate) => candidate.name === tool.task.reader), { [tool.task.idIn]: task.id })) {
+    if (!tool || problem(toolNamed(tool.task.reader), { [tool.task.idIn]: task.id })) {
       throw new ProtocolError(-32602, 'There is no such task');
     }
     return { ...task, ...tool.task };
   }
   async function getTask(params, id, who) {
     const task = taskOf(params, who);
+    if (task.here) return toldHere(task.here);
     const at = now();
     if (dropped.has(task.taskId)) return tasks.told(task, 'cancelled', 'No longer followed here; ZapSign may still finish it.', at);
     if (!finished.has(task.taskId)) {
-      const reader = TOOLS.find((candidate) => candidate.name === task.reader);
+      const reader = toolNamed(task.reader);
       const args = { [task.idIn]: task.id };
       const key = keyNow();
       if (!key) return { ...tasks.told(task, 'completed', '', at), result: failure(`There is no key for ${environment} any more, so ${task.id} could not be read.`) };
@@ -900,7 +1537,12 @@ function createServer({
     return { ...tasks.told(task, 'completed', '', at), result: finished.get(task.taskId) };
   }
   function cancelTask(params, id, who) {
-    dropped.add(taskOf(params, who).taskId);
+    const task = taskOf(params, who);
+    if (task.here) {
+      task.here.stop();
+      return {};
+    }
+    dropped.add(task.taskId);
     return {};
   }
 
@@ -916,7 +1558,7 @@ function createServer({
     return thing;
   };
 
-  const listFor = (who) => TOOLS.filter((tool) => offered(tool, who)).map((tool) => definition(tool, asks(tool), asks(tool) && !confirmsInForm(who)));
+  const listFor = (who) => [...TOOLS, ...LOCAL_TOOLS].filter((tool) => offered(tool, who)).map((tool) => definition(tool, asks(tool), asks(tool) && !confirmsInForm(who), level));
   // What this server speaks, for a modern client that asks before anything else (or probes to
   // learn whether this server is modern at all).
   const discover = () => ({
@@ -983,9 +1625,9 @@ function createServer({
     const valid = object && typeof message.method === 'string';
     if (!valid) return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
     if (!('id' in message)) {
-      // A call the client cancels no longer waits for its form.
+      // A call the client cancels no longer waits for its form, and one that goes on stops.
       if (message.method === 'notifications/cancelled' && message.params) {
-        const cancel = approvals.get(message.params.requestId);
+        const cancel = approvals.get(message.params.requestId) || running.get(message.params.requestId);
         if (cancel) cancel();
       }
       return null;
@@ -1004,14 +1646,26 @@ function createServer({
     }
   }
 
-  return { handle };
+  // Ends what this process is still doing, and leaves nothing half way: everything, or only the
+  // tasks, which nobody can ask about any more once the client is gone.
+  function stop({ onlyTasks = false } = {}) {
+    for (const job of downloading) if (job.taskId || !onlyTasks) job.stop('failed', 'The server was stopped before the download ended.');
+  }
+
+  return { handle, stop };
 }
 
 function main(argv) {
-  const environment = argv[2];
-  if (!Object.hasOwn(ENVIRONMENTS, environment || '')) {
-    process.stderr.write('usage: zapsign-mcp sandbox|prod\n');
+  const showing = argv[2] === 'log';
+  const environment = argv[showing ? 3 : 2];
+  if (!Object.hasOwn(ENVIRONMENTS, environment || '') || (showing && argv.length !== 5)) {
+    process.stderr.write('usage: zapsign-mcp sandbox|prod\n       zapsign-mcp log sandbox|prod <id>\n');
     process.exit(2);
+  }
+  if (showing) {
+    const dir = path.join(logRootFor(process.env, os.homedir()), ENVIRONMENTS[environment].logDir);
+    process.exitCode = showEntry({ dir, id: argv[4], out: process.stdout, err: process.stderr });
+    return;
   }
   const { level, unknown } = levelFor(ENVIRONMENTS[environment]);
   if (unknown !== undefined) {
@@ -1037,8 +1691,15 @@ function main(argv) {
       return;
     }
     server.handle(message).then(send);
-  });
+  }).on('close', () => server.stop({ onlyTasks: true }));
+  // A client may end its servers with a signal: a download that is half way is not left behind.
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    process.on(signal, () => {
+      server.stop();
+      process.exit(128 + os.constants.signals[signal]);
+    });
+  }
 }
 
-module.exports = { createServer, keychainKey, keyFor, levelFor, logRootFor, ENVIRONMENTS, SKILLS_ROOT, TOOLS };
+module.exports = { createServer, keychainKey, keyFor, levelFor, logRootFor, ENVIRONMENTS, LOCAL_TOOLS, SKILLS_ROOT, TOOLS };
 if (require.main === module) main(process.argv);

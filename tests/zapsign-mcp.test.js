@@ -3,7 +3,7 @@
 // the server is built with stand-ins for both, and its log goes to a temporary folder.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -200,9 +200,29 @@ for (const [name, args, expected] of READS) {
   });
 }
 
+// The tools that are not one request of ZapSign's API, listed here by hand: any tool that is not in
+// this list must be one, and runs freely only if it is a GET. `reads` marks those that change
+// nothing and run without asking.
+const LOCAL = {
+  get_documents_status: { reads: true },
+  list_created_webhooks: { reads: true },
+  repeat_write: { reads: false },
+  download_documents: { reads: false },
+};
+const LOCAL_READS = Object.keys(LOCAL).filter((name) => LOCAL[name].reads);
+const LOCAL_WRITES = Object.keys(LOCAL).filter((name) => !LOCAL[name].reads);
+const FREE = [...READS.map(([name]) => name), ...LOCAL_READS].sort();
+// How many tools a client that can approve every call is offered.
+const EVERY = require(SERVER).TOOLS.length + Object.keys(LOCAL).length;
+
+test('the tools that are not one request of the API are the ones listed above', () => {
+  const { LOCAL_TOOLS } = require(SERVER);
+  assert.deepEqual(Object.fromEntries(LOCAL_TOOLS.map((row) => [row.name, { reads: Boolean(row.reads) }])), LOCAL);
+});
+
 test('a client that has not said it is Claude Code is offered the reads and nothing else', async () => {
   const { tools } = (await call(quiet(), 'tools/list')).result;
-  assert.deepEqual(tools.map((t) => t.name).sort(), READS.map(([name]) => name).sort());
+  assert.deepEqual(tools.map((t) => t.name).sort(), FREE);
   assert.ok(tools.every((t) => t.annotations.readOnlyHint === true));
 });
 
@@ -217,6 +237,24 @@ test('an argument the tool does not document is refused, not passed on', async (
   const r = await tool(quiet(), 'list_documents', { page: 2, download_pdf: true });
   assert.equal(r.result.isError, true);
   assert.match(r.result.content[0].text, /download_pdf/);
+});
+
+// ZapSign ignores one date without the other, and answers with every document of the account.
+test('list_documents takes both dates or none: one alone is refused before any request', async () => {
+  for (const args of [{ created_from: '2026-10-01' }, { created_to: '2026-10-09' }, { created_from: '2026-10-01', status: 'pending' }]) {
+    const r = await tool(quiet(), 'list_documents', args);
+    assert.equal(r.result.isError, true);
+    assert.match(r.result.content[0].text, /'created_from' and 'created_to' go together.*every document/);
+  }
+  const { server, asked } = asking();
+  assert.equal((await tool(server, 'list_documents', { created_from: '2026-10-01', created_to: '2026-10-09' })).result.isError, undefined);
+  assert.deepEqual(asked, ['GET https://sandbox.api.zapsign.com.br/api/v1/docs/?created_from=2026-10-01&created_to=2026-10-09']);
+});
+
+test('list_documents says what its answer holds: the oldest first, deleted ones, extras on their own and refused as recusado', async () => {
+  const { description } = (await call(quiet(), 'tools/list')).result.tools.find((listed) => listed.name === 'list_documents');
+  for (const said of ['oldest first', 'sort_order', 'deleted: true', 'parent_doc_token', 'recusado']) assert.ok(description.includes(said), said);
+  assert.doesNotMatch(description, /newest first/);
 });
 
 test('an argument of the wrong kind is refused before any request', async () => {
@@ -381,6 +419,16 @@ test('in an error, a list shows only texts that read as messages, and a hidden p
   for (const kept of ['CPF inválido', '******9999']) assert.ok(text.includes(kept), `${kept} is missing from the answer`);
 });
 
+// How a signer proves who they are, how many tries they have and whether they ever opened the
+// document: settings and an event, not who the signer is.
+test('the agent sees who runs a signer\'s identity check, their tries and when they first opened the document', async () => {
+  const signer = { kyc_provider: 'provider-a', liveness_provider: 'provider-b', max_auth_attempts: 3, first_opened_at: '2026-10-02T08:55:00Z', kyc_answer: 'x-42' };
+  const text = await answerText(quiet({ readKey: () => 'k', fetch: reply(200, { signers: [signer] }) }));
+  for (const kept of ['"kyc_provider": "provider-a"', '"liveness_provider": "provider-b"', '"max_auth_attempts": 3', '"first_opened_at": "2026-10-02T08:55:00Z"', '"kyc_answer": "[hidden]"']) {
+    assert.ok(text.includes(kept), `${kept} is missing from the answer`);
+  }
+});
+
 test('a hidden value stays hidden when ZapSign sends it as an object or a list', async () => {
   const body = {
     answers: [{ variable: 'DOMICILIO', value: { description: 'Av. Reforma 222' } }],
@@ -427,6 +475,7 @@ test('no tool description says where the log is', async () => {
   }
 });
 
+const lines = (root) => logged(root).trim().split('\n').map((line) => JSON.parse(line));
 const logged = (root, dir = 'sandbox') => fs.readdirSync(path.join(root, dir)).sort()
   .map((file) => fs.readFileSync(path.join(root, dir, file), 'utf8')).join('');
 
@@ -455,6 +504,174 @@ test('a created webhook keeps its id in the registry, and the answer gives the i
   assert.equal(kept.id, 4815);
   assert.match(text, /4815/);
   for (const where of [root, 'webhooks.jsonl', 'state/zapsign-mcp']) assert.ok(!text.includes(where), `${where} is in the answer`);
+});
+
+// ZapSign has no request that lists webhooks, so the registry of the ones created here is what
+// says which ids exist; a webhook deleted here is marked there.
+test('list_created_webhooks lists what the registry holds, without the query of a URL, and asks nothing', async () => {
+  const root = temp('zs-');
+  let id = 100;
+  const server = await claude({ logRoot: root, readKey: () => 'k', fetch: async (url, init) => { id += 1; return reply(200, init.method === 'DELETE' ? {} : { id, url: 'https://user:pw@hooks.example/zs?secret=s3cr3t#f', type: 'doc_signed' })(); } });
+  for (let i = 0; i < 3; i += 1) await tool(server, 'create_webhook', { body: { url: 'https://hooks.example/zs', type: 'doc_signed' } });
+  await tool(server, 'delete_webhook', { body: { id: 102 } });
+  const r = await tool(quiet({ logRoot: root }), 'list_created_webhooks', {});
+  assert.equal(r.result.isError, undefined);
+  const [json, note] = r.result.content[0].text.split('\n\n');
+  const row = { type: 'doc_signed', url: 'https://hooks.example/zs', created_at: '2026-10-09T12:00:00.000Z' };
+  assert.deepEqual(JSON.parse(json), [{ id: 101, ...row }, { id: 102, ...row, deleted_at: '2026-10-09T12:00:00.000Z' }, { id: 103, ...row }]);
+  assert.match(note, /only .* created with this server.*panel/i);
+  assert.ok(!r.result.content[0].text.includes(root));
+});
+
+test('list_created_webhooks says so when none was created, and how many lines it cannot read', async () => {
+  const root = temp('zs-');
+  assert.match((await tool(quiet({ logRoot: root }), 'list_created_webhooks', {})).result.content[0].text, /^No webhook has been created/);
+  fs.mkdirSync(path.join(root, 'sandbox'));
+  fs.writeFileSync(path.join(root, 'sandbox', 'webhooks.jsonl'), '{"time":"2026-10-01T00:00:00Z","id":7,"url":"not a link"}\n{"id"\n[]\n{"time":"2026-10-02T00:00:00Z","id":"9","deleted":true}\n');
+  const [json, , unread] = (await tool(quiet({ logRoot: root }), 'list_created_webhooks', {})).result.content[0].text.split('\n\n');
+  assert.deepEqual(JSON.parse(json), [{ id: 7, type: null, url: null, created_at: '2026-10-01T00:00:00Z' }]);
+  assert.equal(unread, "2 lines of the user's webhook registry could not be read: each may be a webhook that is not listed here, or the mark that one was deleted.");
+  fs.writeFileSync(path.join(root, 'sandbox', 'webhooks.jsonl'), '{"id"');
+  const text = (await tool(quiet({ logRoot: root }), 'list_created_webhooks', {})).result.content[0].text;
+  assert.doesNotMatch(text, /No webhook has been created/);
+  assert.match(text, /^No webhook could be read .*\n\n1 line of the user's webhook registry could not be read: it may be/);
+});
+
+test('a last line of the registry that was cut short does not take the next webhook with it', async () => {
+  const root = temp('zs-');
+  const registry = path.join(root, 'sandbox', 'webhooks.jsonl');
+  fs.mkdirSync(path.join(root, 'sandbox'));
+  fs.writeFileSync(registry, '{"time":"2026-10-01T00:00:00Z","id":7,"url":"https://hooks.example/zs","type":"doc_signed"}\n{"time":"2026-10-0');
+  const server = await claude({ logRoot: root, readKey: () => 'k', fetch: reply(200, { id: 8, url: 'https://hooks.example/zs', type: 'doc_refused' }) });
+  await tool(server, 'create_webhook', { body: { url: 'https://hooks.example/zs', type: 'doc_refused' } });
+  const text = (await tool(server, 'list_created_webhooks', {})).result.content[0].text;
+  assert.deepEqual(JSON.parse(text.split('\n\n')[0]).map((row) => row.id), [7, 8]);
+  assert.match(text, /1 line of the user's webhook registry could not be read/);
+  // A whole one is not left an empty line after it.
+  await tool(server, 'create_webhook', { body: { url: 'https://hooks.example/zs', type: 'doc_refused' } });
+  assert.doesNotMatch(fs.readFileSync(registry, 'utf8'), /\n\n/);
+});
+
+test('a webhook that ZapSign did not delete is not marked, and one whose mark could not be kept is said', async () => {
+  const root = temp('zs-');
+  const registry = path.join(root, 'sandbox', 'webhooks.jsonl');
+  await tool(await claude({ logRoot: root, readKey: () => 'k', fetch: reply(404, { detail: 'Not found.' }) }), 'delete_webhook', { body: { id: 7 } });
+  assert.equal(fs.existsSync(registry), false);
+  fs.mkdirSync(registry);
+  const r = await tool(await claude({ logRoot: root, readKey: () => 'k', fetch: async () => new Response(null, { status: 204 }) }), 'delete_webhook', { body: { id: 7 } });
+  assert.equal(r.result.isError, undefined);
+  assert.match(r.result.content[0].text, /Webhook 7 was deleted, but .*registry/);
+});
+
+// Many documents at a glance: get_document answers with everything about each one, which over a
+// couple of hundred documents is far more than their states.
+const many = (n) => Array.from({ length: n }, (_, i) => `doc-token-${String(i).padStart(3, '0')}`);
+const statusServer = (documents, over = {}) => {
+  const asked = [];
+  const root = temp('zs-');
+  let now = 0;
+  let most = 0;
+  const server = quiet({
+    logRoot: root,
+    readKey: () => 'k-123456789',
+    fetch: async (url, init) => {
+      const token = url.split('/').at(-2);
+      asked.push(`${init.method} ${token}`);
+      now += 1;
+      most = Math.max(most, now);
+      await new Promise((resolve) => { setImmediate(resolve); });
+      now -= 1;
+      const found = documents[token];
+      if (found instanceof Error) throw found;
+      return found === undefined ? reply(404, { detail: 'Not found.' })() : reply(200, found)();
+    },
+    ...over,
+  });
+  return { server, asked, root, most: () => most };
+};
+const rowsIn = (r) => JSON.parse(r.result.content[0].text.split('\n\n')[0]);
+
+test('get_documents_status gives the state of each document and each signer, and the log keeps the whole answers', async () => {
+  const document = {
+    ...DOC, token: 'doc-token-000', deleted: false, last_update_at: '2026-10-02T09:00:00Z', date_limit_to_sign: null, name: 'Contrato 123.456.789-09',
+  };
+  const { server, asked, root } = statusServer({ 'doc-token-000': document });
+  const r = await tool(server, 'get_documents_status', { doc_tokens: ['doc-token-000'] });
+  assert.equal(r.result.isError, undefined);
+  const [entry] = lines(root);
+  assert.deepEqual(rowsIn(r), [{
+    token: 'doc-token-000', open_id: 77, name: 'Contrato [cpf]', status: 'signed', deleted: false, created_at: '2026-10-01T10:00:00Z', last_update_at: '2026-10-02T09:00:00Z',
+    signers: [{ token: 's-1', status: 'signed', signed_at: '2026-10-02T09:00:00Z' }], log_entry: entry.id,
+  }]);
+  assert.deepEqual(asked, ['GET doc-token-000']);
+  assert.deepEqual([entry.tool, entry.arguments, entry.status, entry.response], ['get_documents_status', { doc_token: 'doc-token-000' }, 200, document]);
+});
+
+test('get_documents_status says which answers could not be kept in the log', async () => {
+  const documents = Object.fromEntries(many(2).map((token) => [token, { ...DOC, token }]));
+  const { server, root } = statusServer(documents);
+  fs.writeFileSync(path.join(root, 'sandbox'), 'a file where the folder should be');
+  const r = await tool(server, 'get_documents_status', { doc_tokens: many(2) });
+  assert.equal(r.result.isError, undefined);
+  for (const row of rowsIn(r)) assert.match(row.not_kept, /^(?:ENOTDIR|EEXIST)$/);
+  assert.match(r.result.content[0].text, /The full answers could not be saved to the user's log\.$/);
+  // Only some of them: the folder of the log goes with the second read.
+  const root2 = temp('zs-');
+  const { server: half } = statusServer(documents, {
+    logRoot: root2,
+    fetch: async (url) => {
+      if (url.includes('001')) {
+        await until(() => fs.existsSync(path.join(root2, 'sandbox')));
+        fs.rmSync(path.join(root2, 'sandbox'), { recursive: true });
+        fs.writeFileSync(path.join(root2, 'sandbox'), '');
+      }
+      return reply(200, documents[url.split('/').at(-2)])();
+    },
+  });
+  const some = await tool(half, 'get_documents_status', { doc_tokens: many(2) });
+  assert.deepEqual(rowsIn(some).map((row) => [typeof row.log_entry, typeof row.not_kept]), [['string', 'undefined'], ['undefined', 'string']]);
+  assert.match(some.result.content[0].text, /kept in the user's log, each in the entry its log_entry names\. Those with not_kept could not be saved there\.$/);
+});
+
+test('an extra document is said to be one, with the state of its envelope, which is read once', async () => {
+  const extra = (token) => ({ token, name: 'Annex', original_file: 'https://zapsign.s3.amazonaws.com/a.pdf', parent_doc_token: 'envelope-1' });
+  const { server, asked } = statusServer({
+    'extra-doc-1': extra('extra-doc-1'), 'extra-doc-2': extra('extra-doc-2'), 'envelope-1': { token: 'envelope-1', open_id: 8, name: 'Lease', status: 'recusado', deleted: false, signers: [] },
+    'extra-doc-3': { ...extra('extra-doc-3'), parent_doc_token: 'envelope-9' },
+  });
+  const rows = rowsIn(await tool(server, 'get_documents_status', { doc_tokens: ['extra-doc-1', 'extra-doc-2', 'envelope-1', 'extra-doc-3'] }));
+  assert.deepEqual(rows.map(({ log_entry: id, ...row }) => row), [
+    { token: 'extra-doc-1', name: 'Annex', extra_document_of: { token: 'envelope-1', open_id: 8, name: 'Lease', status: 'recusado', deleted: false } },
+    { token: 'extra-doc-2', name: 'Annex', extra_document_of: { token: 'envelope-1', open_id: 8, name: 'Lease', status: 'recusado', deleted: false } },
+    { token: 'envelope-1', open_id: 8, name: 'Lease', status: 'recusado', deleted: false, signers: [] },
+    { token: 'extra-doc-3', name: 'Annex', extra_document_of: { token: 'envelope-9', error: 'ZapSign answered 404' } },
+  ]);
+  assert.equal(asked.filter((line) => line === 'GET envelope-1').length, 1);
+});
+
+test('a document that fails does not take the others with it, and only when all fail is it an error', async () => {
+  const { server } = statusServer({ 'doc-token-000': { token: 'doc-token-000', status: 'pending' }, 'doc-token-002': new TypeError('fetch failed'), 'doc-token-003': [] });
+  const r = await tool(server, 'get_documents_status', { doc_tokens: many(4) });
+  assert.equal(r.result.isError, undefined);
+  assert.deepEqual(rowsIn(r).map(({ log_entry: id, ...row }) => row), [
+    { token: 'doc-token-000', status: 'pending', signers: [] }, { token: 'doc-token-001', error: 'ZapSign answered 404' },
+    { token: 'doc-token-002', error: 'ZapSign did not answer (fetch failed)' }, { token: 'doc-token-003', error: 'ZapSign answered 200 with something that is not a document' },
+  ]);
+  assert.equal((await tool(statusServer({}).server, 'get_documents_status', { doc_tokens: many(2) })).result.isError, true);
+});
+
+test('get_documents_status takes 1 to 50 tokens, asks for each once and few at a time, and says how it goes', async () => {
+  for (const doc_tokens of [undefined, 'doc-token-000', [], many(51), ['doc-token-000', '../../users'], [7]]) {
+    assert.equal((await tool(quiet(), 'get_documents_status', { doc_tokens })).result.isError, true, JSON.stringify(doc_tokens));
+  }
+  assert.match((await tool(quiet({ readKey: () => '' }), 'get_documents_status', { doc_tokens: many(1) })).result.content[0].text, /There is no key for sandbox/);
+  const out = [];
+  const { server, asked, most } = statusServer(Object.fromEntries(many(50).map((token) => [token, { token, status: 'signed' }])), { toClient: (message) => out.push(message) });
+  const r = await call(server, 'tools/call', { name: 'get_documents_status', arguments: { doc_tokens: [...many(49), 'doc-token-000'] }, _meta: { progressToken: 'p' } });
+  assert.deepEqual(rowsIn(r).map((row) => row.token), many(49));
+  assert.equal(asked.length, 49);
+  assert.ok(most() > 1 && most() <= 5, `${most()} at once`);
+  assert.deepEqual(out.at(-1).params, { progressToken: 'p', progress: 49, message: '49 of 49 documents read' });
 });
 
 test('production keeps its own log folder', async () => {
@@ -768,9 +985,11 @@ test('create_document tells the agent about Markdown and signer groups', () => {
 
 test('a GET is free and anything else asks first: names, marks and the example settings agree, tool by tool', async () => {
   const { tools } = (await call(await claude(), 'tools/list')).result;
-  assert.equal(tools.length, TOOLS.length);
+  // A Claude Code that asks by itself is not offered the local tools that ask: only a form of this
+  // server says what they do.
+  assert.deepEqual(tools.map((listed) => listed.name).sort(), [...TOOLS.map((row) => row.name), ...LOCAL_READS].sort());
   for (const listed of tools) {
-    const reads = TOOLS.find((row) => row.name === listed.name).method === 'GET';
+    const reads = LOCAL_READS.includes(listed.name) || TOOLS.find((row) => row.name === listed.name).method === 'GET';
     assert.match(listed.name, reads ? /^(get|list)_/ : /^(?!get_|list_|read_)/);
     assert.equal(Boolean(listed._meta && listed._meta['anthropic/requiresUserInteraction'] === true), !reads, `${listed.name}: asks-first mark`);
     assert.equal(listed.annotations.readOnlyHint, reads, `${listed.name}: read-only hint`);
@@ -792,7 +1011,7 @@ for (const client of [undefined, { name: 'cursor-vscode', version: '1' }, { name
     const server = quiet();
     if (client) await hello(server, client);
     const { tools } = (await call(server, 'tools/list')).result;
-    assert.deepEqual(tools.map((listed) => listed.name).sort(), READS.map(([name]) => name).sort());
+    assert.deepEqual(tools.map((listed) => listed.name).sort(), FREE);
     const r = await tool(server, 'delete_document', { doc_token: DOC_TOKEN });
     assert.equal(r.result.isError, true);
     assert.match(r.result.content[0].text, /Claude Code/);
@@ -875,7 +1094,7 @@ test('a write in production goes to the production host, with the production key
     readKey: (settings) => { seen.push(settings.keychain); return 'k-prod'; },
     fetch: async (url, init) => { seen.push(`${init.method} ${url}`, init.headers.Authorization); return reply(200, { ok: true })(); },
   });
-  assert.equal((await call(server, 'tools/list')).result.tools.length, TOOLS.length);
+  assert.equal((await call(server, 'tools/list')).result.tools.length, TOOLS.length + LOCAL_READS.length);
   const r = await tool(server, 'reprocess_document', { doc_token: DOC_TOKEN, body: { send_webhook: true } });
   assert.equal(r.result.isError, undefined);
   assert.deepEqual(seen, ['zapsign-mcp-prod', `POST https://api.zapsign.com.br/api/v1/docs/${DOC_TOKEN}/reprocess-doc/`, 'Bearer k-prod']);
@@ -892,7 +1111,7 @@ test('a read-only environment offers the reads alone, and a write called anyway 
       fetch: async (url, init) => { seen.push(`${init.method} ${url}`); return reply(200, {})(); },
     });
     const { tools } = (await call(server, 'tools/list')).result;
-    assert.deepEqual(tools.map((listed) => listed.name).sort(), READS.map(([name]) => name).sort());
+    assert.deepEqual(tools.map((listed) => listed.name).sort(), FREE);
     const r = await tool(server, 'delete_signer', { signer_token: DOC_TOKEN });
     assert.equal(r.result.isError, true);
     assert.match(r.result.content[0].text, /read-only/);
@@ -1018,7 +1237,6 @@ test('a read that got no answer is simply an error: nothing is kept and nothing 
 
 // The copy kept before a change: what the write would change, read as it stands, in the log.
 const TEMPLATE = { token: DOC_TOKEN, name: 'NDA', lang: 'es', folder_path: '/contracts/' };
-const lines = (root) => logged(root).trim().split('\n').map((line) => JSON.parse(line));
 
 test('a backup is a read whose path the write can fill', () => {
   for (const row of TOOLS.filter((candidate) => candidate.backup)) {
@@ -1041,7 +1259,7 @@ test('documents, signer groups, signers and templates are backed up before they 
 test('a write that keeps a copy says so to the agent, and the others do not', async () => {
   const { tools } = (await call(await claude(), 'tools/list')).result;
   for (const listed of tools) {
-    const row = TOOLS.find((candidate) => candidate.name === listed.name);
+    const row = TOOLS.find((candidate) => candidate.name === listed.name) || {};
     assert.equal(listed.description.includes("The version before the change is kept in the user's log."), Boolean(row.backup), listed.name);
   }
 });
@@ -1136,6 +1354,70 @@ for (const [why, answer] of [
   });
 }
 
+// `zapsign-mcp log <environment> <id>`: the person reads a whole entry of their log. What it prints
+// is what the agent is not shown, so it goes to a terminal and nowhere else.
+const { showEntry } = require('../lib/log-entry.js');
+const terminal = (isTTY = true) => { const said = { out: '', err: '' }; return { said, out: { isTTY, write: (text) => { said.out += text; } }, err: { write: (text) => { said.err += text; } } }; };
+
+test('the log command prints a whole entry to a terminal, whatever day it is from', async () => {
+  const root = temp('zs-');
+  const entryOf = async (date, body) => {
+    const text = await answerText(quiet({ logRoot: root, readKey: () => 'k', now: () => new Date(date), fetch: reply(200, body) }));
+    return /entry ([0-9a-f]{8})/.exec(text)[1];
+  };
+  const old = await entryOf('2026-10-01T12:00:00Z', DOC);
+  await entryOf('2026-10-09T12:00:00Z', { token: 'other', note: old });
+  const { said, out, err } = terminal();
+  assert.equal(showEntry({ dir: path.join(root, 'sandbox'), id: old, out, err }), 0);
+  const entry = JSON.parse(said.out);
+  assert.deepEqual([entry.id, entry.tool, entry.response], [old, 'get_document', DOC]);
+  assert.equal(said.err, '');
+});
+
+test('the log command prints nothing into a pipe or a file, and says why', async () => {
+  const root = temp('zs-');
+  const id = /entry ([0-9a-f]{8})/.exec(await answerText(quiet({ logRoot: root, readKey: () => 'k', fetch: reply(200, DOC) })))[1];
+  const { said, out, err } = terminal(false);
+  assert.equal(showEntry({ dir: path.join(root, 'sandbox'), id, out, err }), 1);
+  assert.equal(said.out, '');
+  assert.match(said.err, /only to a terminal/);
+  // The real command, whose output here is a pipe, finds the same entry and keeps it to itself.
+  const state = temp('zs-state-');
+  fs.renameSync(root, path.join(state, 'zapsign-mcp'));
+  const run = spawnSync(process.execPath, [SERVER, 'log', 'sandbox', id], { input: '', encoding: 'utf8', env: { ...withoutKeys, XDG_STATE_HOME: state } });
+  assert.deepEqual([run.status, run.stdout], [1, '']);
+  assert.match(run.stderr, /only to a terminal/);
+});
+
+test('the log command knows only the ids of entries, of the environment asked for', () => {
+  const root = temp('zs-');
+  fs.mkdirSync(path.join(root, 'prod'));
+  fs.writeFileSync(path.join(root, 'prod', '2026-10-09.jsonl'), '{"id":"0a1b2c3d","tool":"get_document"}\nnot json 0a1b2c3e\n');
+  fs.writeFileSync(path.join(root, 'prod', 'webhooks.jsonl'), '{"id":"0a1b2c3f"}\n');
+  for (const [environment, id, code, error] of [['prod', '0a1b2c3d', 0, /^$/], ['sandbox', '0a1b2c3d', 1, /no entry 0a1b2c3d/], ['prod', '0a1b2c3e', 1, /no entry/], ['prod', '0a1b2c3f', 1, /no entry/],
+    ['prod', '../prod', 2, /eight/], ['prod', undefined, 2, /eight/]]) {
+    const { said, out, err } = terminal();
+    assert.equal(showEntry({ dir: path.join(root, environment), id, out, err }), code, `${environment} ${id}`);
+    assert.match(said.err, error);
+    assert.ok(!said.err.includes(root));
+  }
+  for (const args of [['log'], ['log', 'staging', '0a1b2c3d'], ['log', 'prod', '0a1b2c3d', 'more']]) {
+    const run = spawnSync(process.execPath, [SERVER, ...args], { input: '', encoding: 'utf8' });
+    assert.equal(run.status, 2, args.join(' '));
+    assert.match(run.stderr, /usage: zapsign-mcp sandbox\|prod\n\s+zapsign-mcp log sandbox\|prod <id>/);
+  }
+});
+
+test('nothing in an entry can act on the terminal that shows it', () => {
+  const root = temp('zs-');
+  fs.mkdirSync(path.join(root, 'sandbox'));
+  fs.writeFileSync(path.join(root, 'sandbox', '2026-10-09.jsonl'), `${JSON.stringify({ id: '0a1b2c3d', response: { name: 'a\u001b[2Jb\u009b2Jc\u202ed é' } })}\n`);
+  const { said, out, err } = terminal();
+  assert.equal(showEntry({ dir: path.join(root, 'sandbox'), id: '0a1b2c3d', out, err }), 0);
+  assert.doesNotMatch(said.out, /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202a-\u202e]/);
+  assert.equal(JSON.parse(said.out).response.name, 'a\u001b[2Jb\u009b2Jc\u202ed é');
+});
+
 // Glama lists the server from GitHub; glama.json tells it who maintains it, so the listing can
 // be claimed by that GitHub account.
 test('glama.json names as maintainer the owner of the repository', () => {
@@ -1173,7 +1455,7 @@ const WRITE_NAMES = TOOLS.filter((row) => row.method !== 'GET').map((row) => row
 test('a client that can show a form is offered every write, in sandbox and in prod', async () => {
   for (const environment of ['sandbox', 'prod']) {
     const { server } = await formClient({ environment });
-    assert.equal((await call(server, 'tools/list')).result.tools.length, TOOLS.length, environment);
+    assert.equal((await call(server, 'tools/list')).result.tools.length, EVERY, environment);
   }
 });
 
@@ -1198,7 +1480,7 @@ for (const [why, options] of [
   test(`a client that ${why} is offered the reads only`, async () => {
     const { server, out } = await formClient({}, options);
     const listed = (await call(server, 'tools/list')).result.tools.map((row) => row.name);
-    assert.deepEqual(listed.sort(), READS.map(([name]) => name).sort());
+    assert.deepEqual(listed.sort(), FREE);
     const r = await tool(server, 'add_signer', { doc_token: DOC_TOKEN, body: BODY });
     assert.equal(r.result.isError, true);
     assert.deepEqual(forms(out), []);
@@ -1207,7 +1489,7 @@ for (const [why, options] of [
 
 test('elicitation that lists its modes counts when it lists forms', async () => {
   const { server } = await formClient({}, { capabilities: { elicitation: { form: {}, url: {} } } });
-  assert.equal((await call(server, 'tools/list')).result.tools.length, TOOLS.length);
+  assert.equal((await call(server, 'tools/list')).result.tools.length, EVERY);
 });
 
 test('a write waits for its form: nothing leaves until the user ticks the box and accepts', async () => {
@@ -1351,7 +1633,7 @@ test('a write without a key asks nothing: the form comes only when the call coul
 test('without a way to write to the client, a client that declares forms is offered the reads only', async () => {
   const server = quiet();
   await call(server, 'initialize', { protocolVersion: '2025-06-18', capabilities: { elicitation: {} }, clientInfo: { name: 'Cursor', version: '1' } });
-  assert.equal((await call(server, 'tools/list')).result.tools.length, READS.length);
+  assert.equal((await call(server, 'tools/list')).result.tools.length, FREE.length);
 });
 
 test('an answer to a request this server never sent is dropped without a reply', async () => {
@@ -1360,7 +1642,6 @@ test('an answer to a request this server never sent is dropped without a reply',
 });
 
 test('the real command sends the form on its own output and acts on the answer read from its input', async () => {
-  const { spawn } = require('node:child_process');
   const root = temp('zs-real-');
   const child = spawn(process.execPath, [SERVER, 'sandbox'], {
     env: { ...withoutKeys, XDG_STATE_HOME: root, ZAPSIGN_SANDBOX_TOKEN: 'k-not-a-real-token' }, stdio: ['pipe', 'pipe', 'ignore'],
@@ -1389,7 +1670,7 @@ test('the real command sends the form on its own output and acts on the answer r
   await seen((line) => line.id === 1);
   write({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   const list = await seen((line) => line.id === 2);
-  assert.equal(list.result.tools.length, TOOLS.length);
+  assert.equal(list.result.tools.length, EVERY);
   // Declined, and about nothing that has a name to read, so nothing goes to ZapSign: the test never
   // reaches the network.
   write({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'add_timestamp', arguments: { body: { url: 'https://example.com/a.pdf' } } } });
@@ -1493,7 +1774,7 @@ test('a modern request without its capabilities is invalid', async () => {
 test('a modern list needs no initialize, says it is complete, how long to keep it, and who answered', async () => {
   const r = await modernCall(quiet(), 'tools/list');
   assert.equal(r.result.resultType, 'complete');
-  assert.equal(r.result.tools.length, TOOLS.length);
+  assert.equal(r.result.tools.length, EVERY);
   assert.ok(Number.isInteger(r.result.ttlMs) && r.result.ttlMs > 0);
   assert.equal(r.result.cacheScope, 'private');
   assert.equal(r.result._meta[SERVER_INFO].name, 'zapsign-sandbox');
@@ -1501,11 +1782,11 @@ test('a modern list needs no initialize, says it is complete, how long to keep i
 
 test('a modern list offers what the client can approve, in the order the legacy list has', async () => {
   const names = async (meta) => (await modernCall(quiet(), 'tools/list', {}, meta)).result.tools.map((row) => row.name);
-  const legacy = (await call(await claude(), 'tools/list')).result.tools.map((row) => row.name);
+  const legacy = (await call((await formClient()).server, 'tools/list')).result.tools.map((row) => row.name);
   assert.deepEqual(await names({}), legacy);
   assert.deepEqual(await names({ capabilities: { elicitation: {} } }), legacy);
-  assert.deepEqual(await names({ capabilities: {}, name: 'claude-code' }), legacy);
-  assert.deepEqual(await names({ capabilities: {} }), READS.map(([name]) => name).filter((name) => legacy.includes(name)).sort((a, b) => legacy.indexOf(a) - legacy.indexOf(b)));
+  assert.deepEqual(await names({ capabilities: {}, name: 'claude-code' }), legacy.filter((name) => !LOCAL_WRITES.includes(name)));
+  assert.deepEqual(await names({ capabilities: {} }), FREE.filter((name) => legacy.includes(name)).sort((a, b) => legacy.indexOf(a) - legacy.indexOf(b)));
   assert.deepEqual(await names({ capabilities: { elicitation: { url: {} } } }), await names({ capabilities: {} }));
   assert.deepEqual(await names({ capabilities: { elicitation: {} }, name: null }), legacy);
 });
@@ -1673,7 +1954,7 @@ const CLAUDE = { name: 'claude-code' };
 test('Claude Code gets the form too, with only Accept or Decline to answer, and no mark that would make it ask twice', async () => {
   const { server, asked } = modernServer();
   const listed = (await modernCall(server, 'tools/list', {}, CLAUDE)).result.tools;
-  assert.equal(listed.length, TOOLS.length);
+  assert.equal(listed.length, EVERY);
   assert.ok(listed.every((row) => row._meta === undefined));
   const args = { doc_token: DOC_TOKEN, body: BODY };
   const first = await modernTool(server, 'add_signer', args, {}, CLAUDE);
@@ -1760,7 +2041,7 @@ test('the real command, modern: it answers the probe, lists its tools and answer
   const lines = run.stdout.trim().split('\n').map((line) => JSON.parse(line));
   assert.deepEqual(lines.map((line) => line.id), [1, 2, 3]);
   assert.deepEqual(lines[0].result.supportedVersions, [MODERN]);
-  assert.equal(lines[1].result.tools.length, TOOLS.length);
+  assert.equal(lines[1].result.tools.length, EVERY);
   assert.equal(lines[2].result.resultType, 'input_required');
   assert.deepEqual(fs.readdirSync(logs), []);
 });
@@ -1879,7 +2160,8 @@ for (const [level, asking] of [['all', WRITE_NAMES], ['destructive', DESTRUCTIVE
     // Claude Code without forms carries the mark exactly where the user must approve.
     const old = (await modernCall(modernServer({ level }).server, 'tools/list', {}, { ...CLAUDE, capabilities: {} })).result.tools;
     assert.deepEqual(old.filter((row) => row._meta).map((row) => row.name).sort(), asking);
-    for (const row of old) {
+    // What the local writes say of it has its own test, further down.
+    for (const row of old.filter(({ name }) => !LOCAL_WRITES.includes(name))) {
       assert.equal(/Runs only after the user approves the call\.$/.test(row.description), asking.includes(row.name), row.name);
       assert.equal(/Runs at once: this server was set up not to ask for it\.$/.test(row.description), WRITE_NAMES.includes(row.name) && !asking.includes(row.name), row.name);
     }
@@ -1912,9 +2194,9 @@ test('the level is read from the variable of its own environment, and anything e
 
 test('the real command reads the level when it starts, and says on stderr when it does not know it', () => {
   const list = `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: { _meta: modernMeta({ capabilities: {}, name: 'other' }) } })}\n`;
-  for (const [environment, value, writes, said] of [['prod', 'none', WRITE_NAMES.length, /^$/], ['prod', 'nothing', 0, /ZAPSIGN_PROD_APPROVAL is "nothing", not one of all, destructive, none; every write will ask first/], ['sandbox', 'none', 0, /^$/]]) {
+  for (const [environment, value, writes, said] of [['prod', 'none', WRITE_NAMES.length + LOCAL_WRITES.length, /^$/], ['prod', 'nothing', 0, /ZAPSIGN_PROD_APPROVAL is "nothing", not one of all, destructive, none; every write will ask first/], ['sandbox', 'none', 0, /^$/]]) {
     const run = spawnSync(process.execPath, [SERVER, environment], { input: list, encoding: 'utf8', env: { ...withoutKeys, ZAPSIGN_PROD_APPROVAL: value } });
-    assert.equal(JSON.parse(run.stdout).result.tools.length, READS.length + writes, `${environment} ${value}`);
+    assert.equal(JSON.parse(run.stdout).result.tools.length, FREE.length + writes, `${environment} ${value}`);
     assert.match(run.stderr, said);
   }
 });
@@ -2024,12 +2306,61 @@ test('each skill is listed with its front matter and every file of its folder, b
 test('a skill names only tools this server has, and links only to files it brings', () => {
   const { loadSkills } = require('../lib/skills.js');
   const { files } = loadSkills(SKILLS);
-  const names = new Set(TOOLS.map((row) => row.name));
+  const names = new Set([...TOOLS.map((row) => row.name), ...Object.keys(LOCAL)]);
   for (const [uri, { text }] of files) {
-    for (const [, name] of text.matchAll(/`((?:get|list|create|add|update|delete|reject|resend|reset|place|sign|validate|reorder|reprocess)_[a-z_]+)`/g)) assert.ok(names.has(name), `${uri} names ${name}`);
+    for (const [, name] of text.matchAll(/`((?:get|list|create|add|update|delete|reject|resend|reset|place|sign|validate|reorder|reprocess|repeat|download)_[a-z_]+)`/g)) assert.ok(names.has(name), `${uri} names ${name}`);
     for (const [, link] of text.matchAll(/\]\(([^)]+)\)/g)) assert.ok(files.has(new URL(link, uri).href), `${uri} links to ${link}`);
     assert.doesNotMatch(text, /!`|^!|@[a-z]+\/[a-z]/m, `${uri} holds nothing a client would run`);
   }
+});
+
+// What these skills must not lose: each comes from something seen with real documents.
+for (const [name, ...must] of [
+  ['investigate-signature', /`get_document`[\s\S]*`get_signer_validations`[\s\S]*`get_document_audit_trail`/, 'attempted_deceit_device_screen_used', 'signer_name_does_not_match',
+    'presented_document_tampered_document_similarity_to_specimen', 'person_showing_the_document_does_not_match_document_photo', 'give its name as it came'],
+  ['recover-missed-webhooks', '"send_webhook": true, "resign_doc": false', 'Never create the document again', 'One first', '`repeat_write`', 'A notice can come late'],
+  ['manage-webhooks', '`repeat_write`', '`list_created_webhooks`', 'does not list webhooks', 'at least half of a day', 'more than 90 %', "ZapSign's panel"],
+  ['check-signed-pdf', '`download_documents`', 'pdftotext -bbox', "anchor's text stays in the PDF after signing", 'does not prove', '`sha256`', 'Do not copy what the PDF holds about people', 'If there are none, say so'],
+]) {
+  test(`the skill ${name} keeps what it is for`, () => {
+    const text = fs.readFileSync(path.join(SKILLS, name, 'SKILL.md'), 'utf8');
+    for (const one of must) assert.ok(one instanceof RegExp ? one.test(text) : text.includes(one), String(one));
+  });
+}
+
+test('a skill reads each field where ZapSign answers it, and not where it only takes it', () => {
+  const skill = (name) => fs.readFileSync(path.join(SKILLS, name, 'SKILL.md'), 'utf8');
+  // get_document gives back the anchors under other names than those they were sent with.
+  assert.match(skill('check-signed-pdf'), /`get_document`[^\n]*`signature_anchor_text` and `rubrica_anchor_text`/);
+  assert.doesNotMatch(skill('check-signed-pdf'), /_placement/);
+  // The deadline has been seen only in the audit trail, and not always.
+  for (const name of ['investigate-signature', 'follow-up-signatures']) {
+    assert.match(skill(name), /`get_document` does not give the deadline\. Look for it in `get_document_audit_trail`/, name);
+    assert.match(skill(name), /If it is not there, say that ZapSign does not show it, not that there is none/, name);
+    assert.doesNotMatch(skill(name), /its deadline \(`date_limit_to_sign`\)|its `status`, its deadline/, name);
+  }
+});
+
+test('no skill suggests a reason of its own for a check that failed', () => {
+  const text = fs.readFileSync(path.join(SKILLS, 'follow-up-signatures', 'SKILL.md'), 'utf8');
+  assert.match(text, /Tell the user what it means, as `investigate-signature` has it\. For a reason that is not in its table, give its name as it came/);
+  for (const one of fs.readdirSync(SKILLS)) assert.doesNotMatch(fs.readFileSync(path.join(SKILLS, one, 'SKILL.md'), 'utf8'), /had expired|was blurred/, one);
+});
+
+test('the README says what a release needs, and what a client without forms is not offered', () => {
+  const readme = fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8').replace(/\s+/g, ' ');
+  assert.match(readme.slice(readme.indexOf('### Releasing')), /secret `ANTHROPIC_API_KEY`/);
+  assert.match(readme, /not offered `repeat_write` for writes that ask, nor `download_documents`/);
+});
+
+test('the README says how many tools there are', () => {
+  const readme = fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
+  assert.ok(readme.includes(`**${EVERY} tools**`) && readme.includes(`each have all ${EVERY}.`), String(EVERY));
+});
+
+test('the README lists every skill', () => {
+  const readme = fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
+  for (const name of fs.readdirSync(SKILLS)) assert.ok(readme.includes(`| \`${name}\` |`), name);
 });
 
 test('a skill or a file that is not there is an invalid parameter, and no address leads out of the skills', async () => {
@@ -2166,4 +2497,1051 @@ test('the form says a secret is there without showing it', async () => {
   const partner = await formOf('update_partner_payment_status', { body: { client_api_token: 's3cret', payment_status: 'paid', more: { password: 's3cret' } } });
   assert.match(partner, /client_api_token \(not shown\), payment_status "paid", more \{"password":"\(not shown\)"\}/);
   assert.doesNotMatch(hook + partner, /s3cret/);
+});
+
+// repeat_write: one approval for several calls of the same write.
+const HOOKS = ['doc_created', 'doc_signed', 'doc_refused'].map((type) => ({ body: { url: 'https://hooks.example.com/zapsign', type } }));
+const again = (tool, calls) => ({ tool, calls });
+const docs = (n) => many(n).map((doc_token) => ({ doc_token }));
+// A ZapSign with a name for each document, that answers a write with what `write` says for its place.
+const repeatFetch = (seen, write = () => reply(200, { ok: true })()) => async (url, init) => {
+  seen.push(`${init.method} ${url.replace('https://sandbox.api.zapsign.com.br', '')}`);
+  if (init.method === 'GET') {
+    const place = Number(url.match(/doc-token-(\d+)/)?.[1] ?? 0);
+    return reply(200, { token: `doc-token-${place}`, name: `NDA ${place}`, status: 'pending', signers: [] })();
+  }
+  return write(seen.filter((line) => !line.startsWith('GET ')).length, init);
+};
+const accept = { action: 'accept', content: { confirm: true } };
+// Approves a call of a modern client and gives its last answer.
+const approved = async (server, name, args, meta = {}) => {
+  const first = await modernTool(server, name, args, {}, meta);
+  if (first.result.resultType !== 'input_required') return first;
+  return modernTool(server, name, args, { inputResponses: approve, requestState: first.result.requestState }, meta, 2);
+};
+const said = (r) => r.result.content[0].text;
+
+test('repeat_write asks once for all its calls, sends them in order, and keeps a line for each', async () => {
+  const seen = [];
+  const bodies = [];
+  const logRoot = temp('zs-');
+  let id = 40;
+  const { server, out } = await formClient({ logRoot, fetch: repeatFetch(seen, (n, init) => { bodies.push(JSON.parse(init.body)); id += 1; return reply(200, { id, ...JSON.parse(init.body) })(); }) });
+  const pending = tool(server, 'repeat_write', again('create_webhook', HOOKS));
+  await settle();
+  assert.deepEqual(seen, [], 'something left before the user answered');
+  assert.equal(forms(out)[0].params.message.split('\n\n')[0], [
+    'Send 3 × create_webhook to ZapSign sandbox?',
+    'type: "doc_created"; "doc_signed"; "doc_refused"',
+    'In all: url "https://hooks.example.com/zapsign"',
+  ].join('\n'));
+  await answer(server, forms(out)[0], accept);
+  const r = await pending;
+  assert.equal(forms(out).length, 1);
+  assert.equal(r.result.isError, undefined);
+  assert.deepEqual(bodies, HOOKS.map(({ body }) => body));
+  assert.match(said(r), /^All 3 calls of create_webhook were done\./);
+  const kept = lines(logRoot).filter((line) => line.tool);
+  assert.deepEqual(kept.map((line) => [line.tool, line.arguments, line.repeat]), HOOKS.map((args, i) => ['create_webhook', args, { call: i + 1, of: 3 }]));
+  for (const line of kept) assert.ok(said(r).includes(line.id), 'the answer names the entry of each call');
+  assert.equal(JSON.parse(said(await tool(server, 'list_created_webhooks', {})).split('\n\n')[0]).length, 3);
+});
+
+test('its form names what each call acts on and says what the write does, whole in four lines', async () => {
+  const form = async (args, over = {}) => {
+    const { server } = modernServer({ fetch: repeatFetch([]), ...over });
+    return confirmOf(await modernTool(server, 'repeat_write', args)).params.message.split('\n\n')[0];
+  };
+  assert.equal(await form(again('delete_document', docs(4)), { environment: 'prod', fetch: async (url) => reply(200, { name: `NDA ${url.at(-2)}`, status: 'pending' })() }), [
+    'Send 4 × delete_document to ZapSign PRODUCTION? DESTRUCTIVE.',
+    'Document: "NDA 0"; "NDA 1"; "NDA 2"; "NDA 3"',
+    'In all: its status pending',
+  ].join('\n'));
+  assert.equal(await form(again('reprocess_document', docs(2).map((args) => ({ ...args, body: { send_webhook: true, resign_doc: false } })))), [
+    'Send 2 × reprocess_document to ZapSign sandbox?',
+    'Document: "NDA 0"; "NDA 1"',
+    'In all: its status pending, send_webhook true, resign_doc false',
+  ].join('\n'));
+  assert.equal(await form(again('add_signer', ['Ana', 'Beto'].map((name) => ({ doc_token: many(1)[0], body: { name, email: `${name.toLowerCase()}@example.com`, send_automatic_email: true } })))), [
+    'Send 2 × add_signer to ZapSign sandbox? Messages people.',
+    'name, email: "Ana", "ana@example.com"; "Beto", "beto@example.com"',
+    'In all: Document "NDA 0", its status pending, send_automatic_email true',
+  ].join('\n'));
+  // What a template is filled with, variable by variable, and the people who sign, as people.
+  assert.equal(await form(again('create_document_from_template', ['Ana López', 'Luis Gómez'].map((name) => ({ body: { template_id: many(1)[0], signer_name: name, data: [{ de: '{{NAME}}', para: name }, { de: '{{DATE}}', para: 'January 5, 2027' }] } })))), [
+    'Send 2 × create_document_from_template to ZapSign sandbox?',
+    'signer_name, data {{NAME}}: "Ana López", "Ana López"; "Luis Gómez",',
+    '"Luis Gómez"',
+    'In all: Template "NDA 0", data {{DATE}} "January 5, 2027"',
+  ].join('\n'));
+  assert.equal(await form(again('create_document', ['Ana', 'Luis'].map((name) => ({ body: { name: `Lease ${name}`, url_pdf: 'https://example.com/lease.pdf', signers: [{ name, email: `${name.toLowerCase()}@example.com` }] } })))), [
+    'Send 2 × create_document to ZapSign sandbox?',
+    'name, signers: "Lease Ana", "Ana" <ana@example.com>; "Lease Luis",',
+    '"Luis" <luis@example.com>',
+    'In all: url_pdf "https://example.com/lease.pdf"',
+  ].join('\n'));
+  assert.match(await form(again('add_timestamp_keeping_signature', [1, 2].map((n) => ({ body: { url: `https://example.com/${n}.pdf` } })))), /^Send 2 × add_timestamp_keeping_signature to ZapSign sandbox\? Billed\.\n/);
+  assert.match(await form(again('resend_notifications', docs(2))), /^Send 2 × resend_notifications to ZapSign sandbox\? Messages people\.\n/);
+  assert.match(await form(again('reject_document', docs(2).map((body) => ({ body: { ...body, notify_signer: true } })))), /DESTRUCTIVE\. Messages people\.\nDocument: "NDA 0"; "NDA 1"\nIn all: its status pending, notify_signer true$/);
+});
+
+// The message of a form without its last sentence, and as one text whatever row each part is in: a
+// value that is longer than a row goes on in the next.
+const formOfRepeat = async (args, over = {}) => confirmOf(await modernTool(modernServer({ fetch: repeatFetch([]), ...over }).server, 'repeat_write', args)).params.message.split('\n\n')[0];
+const inFour = (message) => { const rows = message.split('\n'); assert.ok(rows.length <= 4 && rows.every((row) => [...row].length <= 74), message); return message; };
+
+test('a value that all the calls send is shown whole, in two rows when it takes them', async () => {
+  const reason = 'The customer asked for another version of the contract, with the new address of the branch in Mérida.';
+  const rejected = inFour(await formOfRepeat(again('reject_document', docs(4).map((body) => ({ body: { ...body, rejected_reason: reason } })))));
+  assert.ok(rejected.replace(/\n/g, ' ').includes(`rejected_reason "${reason}"`), rejected);
+  // An address has no spaces to go on at.
+  const url = `https://hooks.example.com/zapsign/production/${'branch-of-the-south-east/'.repeat(2)}events?source=zapsign`;
+  assert.ok(url.length > 74);
+  const hooks = inFour(await formOfRepeat(again('create_webhook', HOOKS.map(({ body }) => ({ body: { ...body, url } })))));
+  assert.ok(hooks.replace(/\n/g, '').includes(`url "${url}"`), hooks);
+  // Neither one that each call has for itself.
+  const own = ['doc_signed', 'doc_refused'].map((type) => ({ body: { type, url: `https://hooks.example.com/${'folder/'.repeat(6)}${type}` } }));
+  const apart = inFour(await formOfRepeat(again('create_webhook', own)));
+  for (const { body } of own) assert.ok(apart.replace(/\n/g, '').includes(`"${body.url}"`), apart);
+});
+
+test('what is only read is left out of the form before anything that is sent', async () => {
+  const reason = 'It was replaced by the version of January, which has the new address of the branch and one more annex.';
+  const message = inFour(await formOfRepeat(again('reject_document', docs(7).map((body) => ({ body: { ...body, rejected_reason: reason } })))));
+  assert.ok(message.replace(/\n/g, ' ').includes(`rejected_reason "${reason}"`), message);
+  assert.doesNotMatch(message, /its status/);
+  for (const { doc_token } of docs(7)) assert.ok(message.includes(`"NDA ${Number(doc_token.slice(-3))}"`), message);
+  assert.match(await formOfRepeat(again('reject_document', docs(3).map((body) => ({ body: { ...body, rejected_reason: 'Replaced' } })))), /its status pending/);
+});
+
+test('when a value does not fit whole beside so many calls, fewer calls fit; none is ever cut', async () => {
+  const { server, out } = modernServer({ fetch: repeatFetch([], refuse) });
+  const reason = 'The signer is another person. '.repeat(3).trim();
+  const calls = docs(20).map((body) => ({ body: { ...body, rejected_reason: reason } }));
+  const r = await modernTool(server, 'repeat_write', again('reject_document', calls));
+  const fits = Number(said(r).match(/only the first (\d+) fit/)[1]);
+  assert.ok(fits > 1 && fits < 20, String(fits));
+  assert.ok(inFour(await formOfRepeat(again('reject_document', calls.slice(0, fits)))).replace(/\n/g, ' ').includes(reason));
+  const long = await modernTool(server, 'repeat_write', again('create_document', ['Ana', 'Luis'].map((name) => ({ body: { name, markdown_text: 'word '.repeat(80) } }))));
+  assert.match(said(long), /send them one at a time with create_document/);
+  assert.deepEqual(out, []);
+});
+
+// Documents with these names, in the order of their places.
+const namedAs = (names) => ({ fetch: async (url) => reply(200, { name: names[Number(url.match(/doc-token-(\d+)/)[1])], status: 'pending', signers: [] })() });
+const cancelled = (n, reason = 'Replaced by the version of January') => again('reject_document', docs(n).map((body) => ({ body: { ...body, rejected_reason: reason } })));
+
+test('twelve documents fit in one form: what their names share is said once, and each shows what follows, cut', async () => {
+  const names = Array.from({ length: 12 }, (_, i) => `Package A${3520079 + i} - Integration kit doc`);
+  assert.equal(inFour(await formOfRepeat(cancelled(12), namedAs(names))), [
+    'Send 12 × reject_document to ZapSign sandbox? DESTRUCTIVE.',
+    'Document "Package A…": 3520079…; 3520080…; 3520081…; 3520082…; 3520083…;',
+    '3520084…; 3520085…; 3520086…; 3520087…; 3520088…; 3520089…; 3520090…',
+    'In all: rejected_reason "Replaced by the version of January"',
+  ].join('\n'));
+});
+
+test('ten fit too when their names end differently, or share nothing', async () => {
+  const ends = ['Integration kit doc', 'Annex of prices', 'Lease', 'Privacy notice', 'Data sheet', 'Power of attorney', 'NDA', 'Services agreement', 'Minutes', 'Receipt'];
+  const people = ['Ana López', 'Beto Cruz', 'Carla Soto', 'Diego Paz', 'Elena Ríos', 'Fabio Lima', 'Gloria Paz', 'Hugo Vera', 'Irma Solís', 'Julio Mora'];
+  for (const names of [ends.map((end, i) => `Package A${3520079 + i} - ${end}`), ends.map((end) => `Package A3520079 - ${end}`), people.map((name) => `Services agreement 2027 of the south-east branch with ${name}`), ends.map((end, i) => `${end} of ${people[i]}`)]) {
+    const message = inFour(await formOfRepeat(cancelled(10), namedAs(names)));
+    const [, about] = message.replace(/\n/g, ' ').match(/^Send 10 × .*?DESTRUCTIVE\. Document(?: "[^"]+…")?: (.*) In all: rejected_reason "Replaced by the version of January"$/);
+    const told = about.split('; ').map((one) => one.replace(/["…]/g, ''));
+    assert.equal(new Set(told).size, 10, message);
+    // Each says the start of what is its own, at least seven letters of it or all there is.
+    told.forEach((one, i) => assert.ok(names[i].includes(one) && (one.length >= 6 || names[i].endsWith(one)), `${one} of ${names[i]}`));
+  }
+});
+
+test('two that would read the same when they are cut are made longer until they do not', async () => {
+  const names = ['Integration kit, first part', 'Integration kit, second part', 'Integration kit, sixth part', ...Array.from({ length: 5 }, (_, i) => `${'ABCDE'[i]} lease of the warehouse number ${i}`)];
+  const message = inFour(await formOfRepeat(cancelled(8), namedAs(names)));
+  const told = [...message.replace(/\n/g, ' ').matchAll(/"(Integration kit[^"]*)"/g)].map((found) => found[1]);
+  assert.deepEqual(told.map((one) => one.replace('…', '').length > 'Integration kit, '.length), [true, true, true], message);
+  assert.equal(new Set(told).size, 3);
+  // With the same name they are told apart by the end of their tokens.
+  const same = inFour(await formOfRepeat(cancelled(10), namedAs(Array(10).fill('Services agreement for the south-east branch, 2027'))));
+  assert.match(same, /\nDocument "Services agr…": …oken-000; …oken-001; /);
+});
+
+test('calls that act on things of two kinds, or on none that is known, are told as they are', () => {
+  const { formOfMany, partsOf } = require('../lib/repeat.js');
+  const on = (called, i) => ({ called, id: `${called}-token-${i}`, name: `${called} of the branch ${i}`, about: `"${called} of the branch ${i}"`, parts: partsOf({ n: i }) });
+  const none = (i) => ({ parts: partsOf({ n: i }) });
+  for (const calls of [[on('Document', 1), none(2), on('Signer', 3)], [none(2), on('Signer', 3), on('Document', 1)]]) {
+    const { message } = formOfMany(() => ['Send 3?'], calls);
+    for (const one of ['"Document of the branch 1"', '"Signer of the branch 3"', 'not given']) assert.ok(message.includes(one), message);
+  }
+});
+
+test('names are cut only when they do not fit whole, and what is sent never is', async () => {
+  const names = ['Package A3520079 - Integration kit doc', 'Package A3520080 - Integration kit doc'];
+  assert.match(inFour(await formOfRepeat(cancelled(2), namedAs(names))).replace(/\n/g, ' '), /Document: "Package A3520079 - Integration kit doc"; "Package A3520080 - Integration kit doc"/);
+  const renamed = Array.from({ length: 5 }, (_, i) => ({ doc_token: docs(5)[i].doc_token, body: { name: `Package B${3520079 + i} - Kit` } }));
+  const message = inFour(await formOfRepeat(again('update_document', renamed), namedAs(Array.from({ length: 5 }, (_, i) => `Package A${3520079 + i} - Integration kit doc`))));
+  for (const { body } of renamed) assert.ok(message.replace(/\n/g, ' ').includes(`"${body.name}"`), message);
+  assert.match(message, /\nDocument "Package A…", name: 3520079/);
+});
+
+test('what follows the shared start is quoted when it could pass for more than one name', async () => {
+  const names = Array.from({ length: 7 }, (_, i) => `Package of the branch ${i}; ${i + 1}, "x": y and the rest of it`);
+  const message = inFour(await formOfRepeat(cancelled(7), namedAs(names)));
+  assert.match(message, /Document "Package of the branch…": "0; 1, \\"x[^;]*…"; "1; 2, /);
+});
+
+test('one whose name cannot be read shows the end of its token, and says so', async () => {
+  const names = Array.from({ length: 10 }, (_, i) => `Package A${3520079 + i} - Integration kit doc`);
+  const read = namedAs(names).fetch;
+  const message = inFour(await formOfRepeat(cancelled(8), { fetch: async (url) => (url.includes('003') ? reply(503, {})() : read(url)) }));
+  assert.match(message.replace(/\n/g, ' '), /…oken-003 \(name not read\)/);
+  const empty = inFour(await formOfRepeat(cancelled(8), namedAs(names.map((name, i) => (i === 3 ? '' : name)))));
+  assert.match(empty.replace(/\n/g, ' '), /…oken-003 \(no name\)/);
+});
+
+test('the agent is asked to show the list whole in the chat before it calls repeat_write', async () => {
+  const { description } = (await modernCall(modernServer().server, 'tools/list')).result.tools.find(({ name }) => name === 'repeat_write');
+  assert.match(description, /first show the user in the chat[^.]*full name and id/);
+});
+
+test('the signers of each call show whole, and so does the name of a variable', async () => {
+  const lease = (signers) => again('create_document', ['Lease 1', 'Lease 2'].map((name) => ({ body: { name, url_pdf: 'https://example.com/a.pdf', signers } })));
+  const said_ = async (args) => inFour(await formOfRepeat(args)).replace(/\n/g, ' ');
+  const name = 'María Fernanda de los Ángeles Hernández y Rodríguez';
+  assert.ok((await said_(lease([{ name, phone_country: '52', phone_number: '999 000 0000' }]))).includes(`signers "${name}" +52 999 000 0000`));
+  // One that does not read as a person does shows as it is sent, with nothing left out.
+  for (const signer of [
+    { name: 'Ana', phone_country: '52' }, { name: 'Ana', phone_number: '9990000000' }, { name: 'Ana', phone_country: '52', phone_number: '9990000000 ext 12' },
+    { name: 'Ana', phone_country: '52999', phone_number: '0000000' }, { name: 'Ana', email: '' }, { name: { first: 'Ana' } }, { email: 'not an address' },
+  ]) {
+    const message = await said_(lease([signer]));
+    assert.ok(message.includes(`signers [${JSON.stringify(signer)}]`), message);
+  }
+  assert.ok((await said_(lease([{ email: 'ana@example.com' }]))).includes('signers (no name) <ana@example.com>'));
+  const variable = '{{FULL NAME OF THE LEGAL REPRESENTATIVE}}';
+  const filled = await said_(again('create_document_from_template', ['Ana', 'Luis'].map((signer_name) => ({ body: { template_id: many(1)[0], signer_name, data: [{ de: variable, para: 'Eva' }] } }))));
+  assert.ok(filled.includes(`data ${variable} "Eva"`), filled);
+});
+
+test('two documents with the same name are told apart, and one whose name cannot be read shows its whole token', async () => {
+  const names = { '000': 'NDA', '001': 'NDA' };
+  const { server } = modernServer({ fetch: async (url) => { const name = names[url.match(/token-(\d+)/)[1]]; return name ? reply(200, { name, status: 'pending' })() : reply(503, {})(); } });
+  const { message } = confirmOf(await modernTool(server, 'repeat_write', again('delete_document', docs(3)))).params;
+  assert.match(message, /\nDocument, its status: "NDA" …oken-000, pending; "NDA" …oken-001, pending;\s+doc-token-002 \(name not read\), not read\n/);
+});
+
+test('a secret is not shown, and the form says when it is not the same in all', async () => {
+  const { server } = modernServer();
+  const calls = [1, 2].map((id) => ({ body: { id, headers: [{ name: 'X-Key', value: `hush-${id}` }] } }));
+  const { message } = confirmOf(await modernTool(server, 'repeat_write', again('create_webhook_header', calls))).params;
+  assert.match(message, /\nid: 1; 2\nIn all: headers \(not shown, not the same in all\)\n/);
+  assert.doesNotMatch(message, /hush/);
+});
+
+test('two fields that would read the same in the form are refused before anything is asked', async () => {
+  const folder = path.dirname(fileAt('nda-0.pdf'));
+  const secret = ['secret-1.pdf', 'secret-2.pdf'].map((name) => { const file = path.join(folder, name); fs.writeFileSync(file, PDF); return file; });
+  const template = many(1)[0];
+  for (const [name, calls, field] of [
+    // What goes is the file of the call, not the one its body names.
+    ['create_document', secret.map((file_path, i) => ({ file_path, body: { name: `NDA ${i}`, file_path: 'nda-0.pdf', 'in the folder': '/tmp/ndas' } })), 'file_path'],
+    ['create_document', secret.map((file_path, i) => ({ file_path, body: { name: `NDA ${i}`, 'in the folder': '/tmp/ndas' } })), 'in the folder'],
+    ['create_document_from_template', ['Ana', 'Luis'].map((signer_name) => ({ body: { template_id: template, signer_name, 'data {{AMOUNT}}': '1,000', data: [{ de: '{{AMOUNT}}', para: '900,000' }] } })), 'data {{AMOUNT}}'],
+    ['create_document_from_template', ['Ana', 'Luis'].map((signer_name) => ({ body: { template_id: template, signer_name, data: [{ de: '{{AMOUNT}}', para: '1,000' }, { de: '{{AMOUNT}}\u200b', para: '900,000' }] } })), 'data {{AMOUNT}}'],
+    ['add_signer', ['Ana', 'Luis'].map((person_) => ({ doc_token: template, body: { name: person_, Document: 'Another one' } })), 'Document'],
+    ['update_document', docs(2).map((args) => ({ ...args, body: { 'its status': 'signed', name: 'NDA' } })), 'its status'],
+    ['update_document', docs(2).map((args) => ({ ...args, body: { doc_token: 'another-token', 'body.doc_token': args.doc_token } })), 'body.doc_token'],
+    ['create_webhook', HOOKS.map(({ body }) => ({ body: { ...body, 'config.url': 'https://good.example.com', config: { url: 'https://bad.example.com' } } })), 'config.url'],
+    // Also when each is in a call of its own, or they differ only in what the form cannot show.
+    ['create_webhook', [{ body: { ...HOOKS[0].body, config: { url: 'a' } } }, { body: { ...HOOKS[1].body, 'config.url': 'b' } }], 'config.url'],
+    ['create_webhook', HOOKS.map(({ body }) => ({ body: { ...body, 'url\u200b': 'https://good.example.com' } })), 'url'],
+  ]) {
+    const { server, asked, out } = modernServer({ fetch: repeatFetch([], refuse) });
+    const r = await modernTool(server, 'repeat_write', again(name, calls));
+    assert.equal(r.result.isError, true, field);
+    assert.ok(said(r).includes(`two different fields would read as '${field}' in the form`), said(r));
+    assert.match(said(r), /Nothing was sent\./);
+    assert.deepEqual([changes(asked), out], [[], []]);
+  }
+});
+
+test('the name of a field cannot pass for another field with its value', async () => {
+  const { server } = modernServer();
+  const calls = HOOKS.map(({ body }) => ({ body: { ...body, 'url "https://good.example.com", note': 'x' } }));
+  const { message } = confirmOf(await modernTool(server, 'repeat_write', again('create_webhook', calls))).params;
+  assert.match(message.replace(/\n/g, ' '), /In all: url "https:\/\/hooks\.example\.com\/zapsign", "url \\"https:\/\/good\.example\.com\\", note" "x"/);
+});
+
+test('calls that do not fit whole in the form are not asked for: the answer says how many do', async () => {
+  const seen = [];
+  const { server, out } = modernServer({ fetch: repeatFetch(seen, refuse) });
+  const long = docs(20).map((args, i) => ({ ...args, body: { name: `Service agreement, version ${i}` } }));
+  const r = await modernTool(server, 'repeat_write', again('update_document', long));
+  assert.equal(r.result.isError, true);
+  const [, fits] = said(r).match(/only the first (\d+) fit.*Nothing was sent/s);
+  assert.ok(Number(fits) > 1 && Number(fits) < 20, fits);
+  assert.deepEqual([changes(seen), out], [[], []]);
+  const { message } = confirmOf(await modernTool(server, 'repeat_write', again('update_document', long.slice(0, Number(fits))))).params;
+  const shownLines = message.split('\n\n')[0].split('\n');
+  assert.ok(shownLines.length <= 4 && shownLines.every((line) => [...line].length <= 74), message);
+  for (const { body } of long.slice(0, Number(fits))) assert.ok(message.replace(/\n/g, ' ').includes(`"${body.name}"`), body.name);
+  assert.doesNotMatch(message, /more/);
+  // One whose own text is longer than a line is never shown in part.
+  const texts = [1, 2].map((n) => ({ body: { name: 'NDA', markdown_text: `${'word '.repeat(40)}${n}` } }));
+  assert.match(said(await modernTool(server, 'repeat_write', again('create_document', texts))), /send them one at a time with create_document/);
+});
+
+test('every call is checked before the user is asked: one wrong and none is sent', async () => {
+  const { server, asked, out } = modernServer();
+  const refused = async (args, why) => {
+    const r = await modernTool(server, 'repeat_write', args);
+    assert.equal(r.result.isError, true, String(why));
+    assert.match(said(r), why);
+  };
+  await refused(again('delete_document', [{ doc_token: many(1)[0] }, { doc_token: 'a/b' }, { doc: 'x' }]), /call 2: 'doc_token' is not a token.*call 3: 'doc' is not an argument of delete_document.*[Nn]othing was sent/s);
+  await refused(again('delete_document', [...docs(2), ...docs(1)]), /calls 1 and 3 are the same/);
+  await refused(again('delete_document', docs(1)), /'calls' must hold 2 to 20 items/);
+  await refused(again('delete_document', docs(21)), /'calls' must hold 2 to 20 items/);
+  await refused(again('get_document', docs(2)), /get_document only reads/);
+  await refused(again('get_documents_status', docs(2)), /get_documents_status only reads/);
+  await refused(again('no_such_tool', docs(2)), /no tool 'no_such_tool'/);
+  for (const name of ['repeat_write', 'sign_in_batch']) await refused(again(name, docs(2)), new RegExp(`${name} cannot be repeated`));
+  await refused(again('create_document', [{ file_path: '/no/such.pdf', body: { name: 'A' } }, { body: { name: 'B' } }]), /call 1: there is no such file/);
+  assert.deepEqual([asked, out], [[], []]);
+});
+
+test('a document ZapSign says is not there is a wrong call: nothing is asked', async () => {
+  const { server, asked } = modernServer({ fetch: async (url, init) => { asked.push(`${init.method} ${url}`); return url.includes('001') ? reply(404, { detail: 'Not found.' })() : reply(200, DOC)(); } });
+  const r = await modernTool(server, 'repeat_write', again('delete_document', docs(3)));
+  assert.equal(r.result.isError, true);
+  assert.match(said(r), /call 2: ZapSign has no document doc-token-001.*Nothing was sent/s);
+  assert.deepEqual(changes(asked), []);
+});
+
+test('its approval is good for that very list, once', async () => {
+  const seen = [];
+  const { server } = modernServer({ fetch: repeatFetch(seen) });
+  const args = again('delete_document', docs(3));
+  const state = async () => (await modernTool(server, 'repeat_write', args)).result.requestState;
+  const retry = (other, requestState) => modernTool(server, 'repeat_write', other, { inputResponses: approve, requestState }, {}, 2);
+  for (const other of [again('delete_document', docs(2)), again('delete_document', docs(4)), again('delete_document', docs(3).reverse()), again('delete_signer_groups', docs(3))]) {
+    assert.match(said(await retry(other, await state())), /given for another call/);
+  }
+  assert.deepEqual(changes(seen), []);
+  // Neither does it serve for one of its calls, sent on its own.
+  const single = await modernTool(server, 'delete_document', docs(1)[0], { inputResponses: approve, requestState: await state() }, {}, 2);
+  assert.match(said(single), /given for another call/);
+  const requestState = await state();
+  assert.equal((await retry(args, requestState)).result.isError, undefined);
+  assert.equal(changes(seen).length, 3);
+  assert.match(said(await retry(args, requestState)), /already used once/);
+  assert.equal(changes(seen).length, 3);
+});
+
+test('a file of the list that changes after the form is not sent, nor are the others', async () => {
+  const { server, asked } = modernServer();
+  // In one folder, which is long on macOS.
+  const files = [fileAt('ana.pdf')];
+  files.push(path.join(path.dirname(files[0]), 'beto.pdf'));
+  fs.writeFileSync(files[1], PDF);
+  const args = again('create_document', files.map((file_path, i) => ({ file_path, body: { name: `NDA ${i}` } })));
+  const first = await modernTool(server, 'repeat_write', args);
+  assert.match(confirmOf(first).params.message, /\nname, file_path: "NDA 0", "ana\.pdf" \(PDF, 17 bytes\); "NDA 1",\n"beto\.pdf" \(PDF, 17 bytes\)\nIn all: in the folder "[^"]+"\n/);
+  fs.writeFileSync(files[1], '%PDF-1.7 another');
+  const r = await modernTool(server, 'repeat_write', args, { inputResponses: approve, requestState: first.result.requestState }, {}, 2);
+  assert.match(said(r), /the file changed after the user saw its form/);
+  assert.deepEqual(changes(asked), []);
+});
+
+// A folder whose path is so many letters long, wherever this system keeps its temporary files.
+function folderOf(letters) {
+  const parent = fs.realpathSync(temp('zs-file-'));
+  const folder = path.join(parent, 'signed-contracts-of-the-branch-'.repeat(10).slice(0, letters - parent.length - 2).concat('s'));
+  assert.equal(folder.length, letters);
+  fs.mkdirSync(folder);
+  return folder;
+}
+const filesIn = (folder, names) => names.map((name) => { const file = path.join(folder, name); fs.writeFileSync(file, PDF); return file; });
+
+test('the folder of all its files is shown whole, in two rows when it is long', async () => {
+  const folder = folderOf(100);
+  const message = inFour(await formOfRepeat(again('create_document', filesIn(folder, ['ana.pdf', 'beto.pdf']).map((file_path) => ({ file_path, body: { lang: 'es' } })))));
+  // It is one word, longer than a row, so it goes on in the next one.
+  assert.ok(message.replace(/\s/g, '').includes(`inthefolder"${folder.replace(/\s/g, '')}"`), message);
+});
+
+test('a folder that does not fit whole shows both its ends, since it is not sent', async () => {
+  const folder = folderOf(180);
+  const args = (many_, body) => again('create_document', filesIn(folder, Array.from({ length: many_ }, (_, i) => `contract-${i}.pdf`)).map((file_path, i) => ({ file_path, body: { name: `NDA ${i}`, ...body } })));
+  const message = inFour(await formOfRepeat(args(2, { lang: 'es' })));
+  const [, first, last] = message.replace(/\s/g, '').match(/inthefolder"([^"…]+)…([^"…]+)"/);
+  const whole = folder.replace(/\s/g, '');
+  assert.ok(whole.startsWith(first) && whole.endsWith(last) && first.length >= 7 && last.length >= 15, message);
+  // What is sent never gives way to it: the calls that do not fit are not asked for.
+  const { server, out } = modernServer();
+  const r = await modernTool(server, 'repeat_write', args(12, { lang: 'es' }));
+  assert.match(said(r), /only the first \d fit: send them in lots/);
+  assert.deepEqual(out, []);
+});
+
+test('files of two folders whose ends are the same show each folder whole, or are not asked for', async () => {
+  const parent = folderOf(110);
+  const file = (client) => { const folder = path.join(parent, client, 'documents of 2026'); fs.mkdirSync(folder, { recursive: true }); return filesIn(folder, ['nda.pdf'])[0]; };
+  const lot = (...clients) => again('create_document', clients.map((client) => ({ file_path: file(client), body: {} })));
+  // Told apart by what their ends show.
+  const message = inFour(await formOfRepeat(lot('ana', 'luis')));
+  assert.match(message.replace(/\n/g, ' '), /a\/documents of 2026".*s\/documents of 2026"/);
+  const { server, out } = modernServer();
+  const deep = 'the same folder for every client/';
+  const r = await modernTool(server, 'repeat_write', lot(`ana/${deep}`, `luis/${deep}`));
+  assert.match(said(r), /not even two fit: send them one at a time/);
+  assert.deepEqual(out, []);
+});
+
+test('declined or closed, none of its calls is sent', async () => {
+  for (const [result, why] of [[{ action: 'decline' }, /the user declined it/], [{ action: 'cancel' }, /the user closed its form/], [{ action: 'accept', content: { confirm: false } }, /without ticking/]]) {
+    const { server, out, asked } = await formClient();
+    const pending = tool(server, 'repeat_write', again('create_webhook', HOOKS));
+    await settle();
+    await answer(server, forms(out)[0], result);
+    const r = await pending;
+    assert.equal(r.result.isError, true);
+    assert.match(said(r), why);
+    assert.deepEqual(changes(asked), []);
+  }
+});
+
+test('it stops at the first call whose answer could not be kept, and says so', async () => {
+  // The log cannot be written any more from the call of that place on.
+  const from = async (place) => {
+    const seen = [];
+    const logRoot = temp('zs-');
+    const fetch = repeatFetch(seen, (n) => {
+      if (n === place) { fs.rmSync(logRoot, { recursive: true }); fs.writeFileSync(logRoot, 'a file where the log should be'); }
+      return reply(200, { ok: true })();
+    });
+    const r = await modernTool(modernServer({ logRoot, fetch, level: 'none' }).server, 'repeat_write', again('resend_notifications', docs(4)));
+    return { r, sent: seen.filter((line) => !line.startsWith('GET ')).length };
+  };
+  const second = await from(2);
+  assert.equal(second.sent, 2);
+  assert.equal(second.r.result.isError, true);
+  assert.match(said(second.r), /^2 of 4 calls of resend_notifications were done; the answer of call 2 could not be saved to the user's log \((?:ENOTDIR|EEXIST)\); calls 3 and 4 were not sent\. Do not send again the ones that were done\./);
+  assert.match(said(second.r), /The full answers are kept in the user's log, each in the entry beside it, but for that of call 2\.$/);
+  const first = await from(1);
+  assert.equal(first.sent, 1);
+  assert.match(said(first.r), /^1 of 4 calls of resend_notifications was done; the answer of call 1 could not be saved .*; calls 2 to 4 were not sent\./);
+  assert.doesNotMatch(said(first.r), /are kept in the user's log/);
+  // With nothing left to stop, everything was done all the same.
+  const last = await from(4);
+  assert.equal(last.r.result.isError, undefined);
+  assert.match(said(last.r), /^All 4 calls of resend_notifications were done, but the answer of call 4 could not be saved to the user's log/);
+});
+
+test('it stops at the first error and says which calls were done, which failed and which were not sent', async () => {
+  const seen = [];
+  const logRoot = temp('zs-');
+  const { server } = modernServer({ logRoot, fetch: repeatFetch(seen, (n) => (n === 2 ? reply(400, { detail: 'Already signed.' }) : reply(200, { done: n }))()) });
+  const r = await approved(server, 'repeat_write', again('delete_document', docs(4)));
+  assert.equal(r.result.isError, true);
+  assert.match(said(r), /^1 of 4 calls of delete_document was done; call 2 failed; calls 3 and 4 were not sent\./);
+  assert.match(said(r), /call 2: ZapSign \(sandbox\) answered 400: .*Already signed/);
+  assert.equal(changes(seen).length, 2);
+  // Each one that went kept its copy first.
+  assert.deepEqual(lines(logRoot).map((line) => [line.arguments.doc_token, line.sent, line.status]), [
+    ['doc-token-000', false, null], ['doc-token-000', undefined, 200], ['doc-token-001', false, null], ['doc-token-001', undefined, 400],
+  ]);
+});
+
+test('a call that got no answer stops the rest and is said to have perhaps arrived', async () => {
+  const seen = [];
+  const { server } = modernServer({ fetch: repeatFetch(seen, async (n) => { if (n === 2) throw new TypeError('fetch failed'); return reply(200, {})(); }) });
+  const r = await approved(server, 'repeat_write', again('resend_notifications', docs(3)));
+  assert.equal(r.result.isError, true);
+  assert.match(said(r), /^1 of 3 calls of resend_notifications was done; call 2 got no answer and may have arrived; call 3 was not sent\./);
+  assert.match(said(r), /fetch failed.*check with a read before sending it again/s);
+  assert.equal(changes(seen).length, 2);
+});
+
+test('a call whose copy cannot be kept is not sent, nor are those after it', async () => {
+  const seen = [];
+  let reading = 0;
+  const { server } = modernServer({ fetch: async (url, init) => { if (init.method === 'GET') { reading += 1; if (reading > 4) return reply(500, {})(); } return repeatFetch(seen)(url, init); } });
+  const r = await approved(server, 'repeat_write', again('delete_document', docs(3)));
+  assert.match(said(r), /^1 of 3 calls of delete_document was done; call 2 could not be sent; call 3 was not sent\./);
+  assert.equal(changes(seen).length, 1);
+});
+
+test('a call the client cancels while it runs sends no more', async () => {
+  const seen = [];
+  let server;
+  const fetch = repeatFetch(seen, async (n) => { if (n === 2) await server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } }); return reply(200, {})(); });
+  ({ server } = modernServer({ fetch }));
+  const r = await approved(server, 'repeat_write', again('create_webhook', HOOKS));
+  assert.equal(changes(seen).length, 2);
+  assert.match(said(r), /^2 of 3 calls of create_webhook were done; call 3 was not sent: the call was cancelled\./);
+  assert.equal(r.result.isError, true);
+});
+
+test('while it runs the client hears how many are done', async () => {
+  const { server, out } = await formClient();
+  const pending = call(server, 'tools/call', { name: 'repeat_write', arguments: again('create_webhook', HOOKS), _meta: { progressToken: 'p' } });
+  await settle();
+  await answer(server, forms(out)[0], accept);
+  await pending;
+  assert.deepEqual(out.filter((message) => message.method === 'notifications/progress').map(({ params }) => params.message), ['1 of 3 sent', '2 of 3 sent', '3 of 3 sent']);
+});
+
+test('it asks as the write it repeats does, at each level', async () => {
+  for (const [level, name, calls, asks] of [
+    ['all', 'create_webhook', HOOKS, true], ['destructive', 'create_webhook', HOOKS, false], ['destructive', 'delete_document', docs(2), true], ['none', 'delete_document', docs(2), false],
+  ]) {
+    const logRoot = temp('zs-');
+    const { server, asked } = modernServer({ level, logRoot });
+    const r = await modernTool(server, 'repeat_write', again(name, calls));
+    assert.equal(r.result.resultType, asks ? 'input_required' : 'complete', `${level} ${name}`);
+    assert.equal(changes(asked).length, asks ? 0 : calls.length, `${level} ${name}`);
+    if (!asks) assert.ok(lines(logRoot).every((line) => line.asked === false));
+  }
+});
+
+test('a client that cannot ask is offered it only when some write goes without asking, and never for one that asks', async () => {
+  const plain = { capabilities: {}, name: 'other' };
+  const offered = async (level, meta) => (await modernCall(modernServer({ level }).server, 'tools/list', {}, meta)).result.tools.find((row) => row.name === 'repeat_write');
+  for (const meta of [plain, { ...CLAUDE, capabilities: {} }]) {
+    assert.equal(await offered('all', meta), undefined);
+    for (const level of ['destructive', 'none']) assert.equal((await offered(level, meta))._meta, undefined);
+    const { server, asked } = modernServer({ level: 'destructive' });
+    const r = await modernTool(server, 'repeat_write', again('delete_document', docs(2)), {}, meta);
+    assert.equal(r.error.code, -32021);
+    assert.deepEqual(asked, []);
+    assert.equal((await modernTool(server, 'repeat_write', again('create_webhook', HOOKS), {}, meta)).result.isError, undefined);
+  }
+  assert.match((await offered('all', {})).description, /Runs only after the user approves the whole list, in one form\.$/);
+  assert.match((await offered('destructive', {})).description, /Asks the user, once for the whole list, when the write it repeats asks\.$/);
+  assert.match((await offered('none', {})).description, /Runs at once: this server was set up not to ask for it\.$/);
+});
+
+test('a write that gives a task on its own gives its first answer when repeated', async () => {
+  const { server } = modernServer({ fetch: reply(200, { check_id: CHECK_ID, status: 'not_started' }) });
+  const calls = ['71423860', '71423861'].map((national_id) => ({ body: { ...CHECK_CALL.body, national_id } }));
+  const r = await approved(server, 'repeat_write', again('create_background_check', calls), FOLLOWS);
+  assert.equal(r.result.resultType, 'complete');
+  assert.match(said(r), /^All 2 calls of create_background_check were done\./);
+});
+
+// download_documents: the PDFs themselves, in a folder of this computer.
+const FILES_HOST = 'https://zapsign.s3.amazonaws.com';
+const pdfOf = (name) => `%PDF-1.7\n${name}`;
+const sha = (text) => require('node:crypto').createHash('sha256').update(text).digest('hex');
+const pdfReply = (text, headers = {}) => new Response(text, { status: 200, headers: { 'content-type': 'application/pdf', ...headers } });
+// A ZapSign with these documents and the host of its files. `file` may answer for a file instead.
+const downloads = (documents, { file, ...over } = {}) => {
+  const seen = [];
+  const sent = [];
+  const out = [];
+  const logRoot = temp('zs-');
+  const fetch = async (url, init = {}) => {
+    const { hostname, pathname } = new URL(url);
+    sent.push({ url, init });
+    if (hostname === 'sandbox.api.zapsign.com.br') {
+      const token = pathname.split('/')[4];
+      seen.push(`document ${token}`);
+      const it = documents[token];
+      return it === undefined ? reply(404, { detail: 'Not found.' })() : reply(200, typeof it === 'function' ? it() : it)();
+    }
+    seen.push(`file ${hostname}${pathname}`);
+    const special = file && await file(url, init);
+    return special || pdfReply(pdfOf(pathname));
+  };
+  const build = (more = {}) => quiet({ readKey: () => 'k-123456789', toClient: (message) => out.push(message), fetch, logRoot, ...over, ...more });
+  return { seen, sent, out, logRoot, server: build(), build, files: () => seen.filter((line) => line.startsWith('file ')) };
+};
+const ANA = 'doc-token-ana';
+const LUIS = 'doc-token-luis';
+const EXTRA = 'doc-token-extra';
+const documentOf = (token, name, over = {}) => ({
+  token, name, status: 'pending', original_file: `${FILES_HOST}/${token}/original.pdf?Signature=secret-link`, signed_file: `${FILES_HOST}/${token}/signed.pdf?Signature=secret-link`,
+  extra_docs: [], signers: [{ token: 's-1', name: 'Ana', status: 'signed' }, { token: 's-2', name: 'Luis', status: 'new' }], ...over,
+});
+const extraOf = (token, name) => ({ token, name, original_file: `${FILES_HOST}/${token}/original.pdf`, signed_file: `${FILES_HOST}/${token}/signed.pdf` });
+const filesOf = (r) => JSON.parse(said(r).split('\n\n')[1]);
+
+// A path as the form shows it: whole, or both its ends when it is long, as the temporary folder of macOS is.
+const inForm = (place) => (place.length > 66 ? `${place.slice(0, 20)}…${place.slice(-45)}` : place);
+
+test('a folder with a long path is shown by its two ends, on one line', async () => {
+  const folder = path.join(fs.realpathSync(temp('zs-pdf-')), 'a folder with quite a long name', 'and another one inside it', 'signed contracts');
+  fs.mkdirSync(folder, { recursive: true });
+  const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana') });
+  const line = confirmOf(await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder })).params.message.split('\n')[1];
+  assert.equal(line, `Into "${folder.slice(0, 20)}…${folder.slice(-45)}"`);
+  assert.ok(line.length <= 74 && line.endsWith('signed contracts"'), line);
+});
+
+test('download_documents asks first, saying what the agent will be able to read, how many and where', async () => {
+  const folder = temp('zs-pdf-');
+  const { server, files } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana'), [LUIS]: documentOf(LUIS, 'NDA Luis') });
+  const r = await modernTool(server, 'download_documents', { doc_tokens: [ANA, LUIS], folder });
+  const { message, requestedSchema } = confirmOf(r).params;
+  assert.equal(message, [
+    'Download 2 documents (signed, with their extras) from ZapSign sandbox?',
+    `Into "${inForm(fs.realpathSync(folder))}"`,
+    'The agent will be able to read the PDFs whole, personal data included.',
+    'Documents (2): "NDA Ana", "NDA Luis"',
+    '',
+    'Answer Yes (or tick the box) and submit to download them. No, declining or closing this downloads nothing.',
+  ].join('\n'));
+  assert.equal(requestedSchema.properties.confirm.title, 'Download to this computer (sandbox)');
+  assert.deepEqual([files(), fs.readdirSync(folder)], [[], []]);
+  const no = await modernTool(server, 'download_documents', { doc_tokens: [ANA, LUIS], folder }, { inputResponses: { confirm: { action: 'decline' } }, requestState: r.result.requestState }, {}, 2);
+  assert.match(said(no), /the user declined it, so nothing was downloaded\.$/);
+  assert.deepEqual([files(), fs.readdirSync(folder)], [[], []]);
+});
+
+test('each file goes to the folder, closed to others, and the answer says its path, size, digest and who has signed, never its link', async () => {
+  const folder = fs.realpathSync(temp('zs-pdf-'));
+  const { server, sent, logRoot } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana', { extra_docs: [extraOf(EXTRA, 'Annex')] }) });
+  const r = await approved(server, 'download_documents', { doc_tokens: [ANA], folder });
+  assert.equal(r.result.isError, undefined);
+  assert.match(said(r), /^2 files saved in /);
+  const names = [`${ANA}-signed.pdf`, `${EXTRA}-signed.pdf`];
+  assert.deepEqual(fs.readdirSync(folder).sort(), [...names].sort());
+  assert.deepEqual(filesOf(r), [[ANA, 'NDA Ana', {}], [EXTRA, 'Annex', { extra_document_of: ANA }]].map(([token, name, extra], i) => {
+    const text = pdfOf(`/${token}/signed.pdf`);
+    assert.equal(fs.readFileSync(path.join(folder, names[i]), 'utf8'), text);
+    assert.equal(fs.statSync(path.join(folder, names[i])).mode & 0o777, 0o600);
+    return { token, name, ...extra, path: path.join(folder, names[i]), bytes: text.length, sha256: sha(text), signed: '1 of 2' };
+  }));
+  // The key goes to ZapSign's API only, and the link to nobody but the host of the files.
+  for (const { url, init } of sent.filter(({ url }) => new URL(url).origin === FILES_HOST)) assert.doesNotMatch(JSON.stringify([url, init.headers ?? {}]), /k-123456789|authorization/i);
+  assert.doesNotMatch(JSON.stringify(r), /secret-link|amazonaws/);
+  const kept = lines(logRoot).at(-1);
+  assert.deepEqual([kept.tool, kept.arguments.doc_tokens, kept.response.length], ['download_documents', [ANA], 2]);
+});
+
+test('the original version and no extras, when that is what was asked for', async () => {
+  const folder = temp('zs-pdf-');
+  const { server, files } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana', { extra_docs: [extraOf(EXTRA, 'Annex')] }) });
+  const args = { doc_tokens: [ANA], folder, version: 'original', include_extras: false };
+  assert.match(confirmOf(await modernTool(server, 'download_documents', args)).params.message, /^Download 1 document \(original, without extras\) from/);
+  await approved(server, 'download_documents', args);
+  assert.deepEqual(files(), [`file zapsign.s3.amazonaws.com/${ANA}/original.pdf`]);
+  assert.deepEqual(fs.readdirSync(folder), [`${ANA}-original.pdf`]);
+});
+
+test('each document is asked for right before its files, and again when its links are over a minute old', async () => {
+  let time = Date.parse('2026-10-09T12:00:00Z');
+  const { server, seen } = downloads(
+    { [ANA]: documentOf(ANA, 'NDA', { extra_docs: [extraOf(EXTRA, 'Annex')] }), [LUIS]: documentOf(LUIS, 'NDA') },
+    { level: 'none', now: () => new Date(time), file: () => { time += 61 * 1000; } },
+  );
+  await modernTool(server, 'download_documents', { doc_tokens: [ANA, LUIS, ANA], folder: temp('zs-pdf-') });
+  assert.deepEqual(seen, [
+    `document ${ANA}`, `file zapsign.s3.amazonaws.com/${ANA}/signed.pdf`, `document ${ANA}`, `file zapsign.s3.amazonaws.com/${EXTRA}/signed.pdf`,
+    `document ${LUIS}`, `file zapsign.s3.amazonaws.com/${LUIS}/signed.pdf`,
+  ]);
+});
+
+test('an extra asked for by its own token says of which envelope it is, and who has signed that', async () => {
+  const { server } = downloads({ [EXTRA]: { ...extraOf(EXTRA, 'Annex'), parent_doc_token: ANA }, [ANA]: documentOf(ANA, 'NDA') }, { level: 'none' });
+  const [row] = filesOf(await modernTool(server, 'download_documents', { doc_tokens: [EXTRA], folder: temp('zs-pdf-') }));
+  assert.deepEqual([row.token, row.extra_document_of, row.signed, row.error], [EXTRA, ANA, '1 of 2', undefined]);
+});
+
+test('one that cannot be downloaded says why and the others still come; only when none comes is it an error', async () => {
+  const folder = temp('zs-pdf-');
+  const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana', { signed_file: null }), [LUIS]: documentOf(LUIS, 'NDA Luis') }, { level: 'none' });
+  const r = await modernTool(server, 'download_documents', { doc_tokens: [ANA, 'no-such-token', LUIS], folder });
+  assert.equal(r.result.isError, undefined);
+  assert.match(said(r), /^1 file saved in .*; 2 not\./);
+  const [none, missing, fine] = filesOf(r);
+  assert.match(none.error, /^ZapSign gives no signed file for it now \(signed_file is null\)$/);
+  assert.equal(missing.error, 'ZapSign answered 404');
+  assert.equal(fine.error, undefined);
+  const nothing = await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder });
+  assert.equal(nothing.result.isError, true);
+  assert.match(said(nothing), /^No file was saved\./);
+});
+
+for (const [why, link, named] of [
+  ['another host', 'https://files.example.com/a.pdf', 'files.example.com'],
+  ['a host that only starts like it', 'https://zapsign.s3.amazonaws.com.example.com/a.pdf', 'zapsign.s3.amazonaws.com.example.com'],
+  ['another bucket', 'https://other.s3.amazonaws.com/a.pdf', 'other.s3.amazonaws.com'],
+  ['plain HTTP', 'http://zapsign.s3.amazonaws.com/a.pdf', 'http://zapsign.s3.amazonaws.com'],
+  ['another port', 'https://zapsign.s3.amazonaws.com:8443/a.pdf', 'zapsign.s3.amazonaws.com:8443'],
+  ['a user in the address', 'https://user:pass@zapsign.s3.amazonaws.com/a.pdf', 'zapsign.s3.amazonaws.com'],
+  ['a file of this computer', 'file:///etc/passwd', 'file:'],
+  ['something that is no address', 'not a link', 'not an address'],
+]) {
+  test(`a file at ${why} is refused and named, and never asked for`, async () => {
+    const folder = temp('zs-pdf-');
+    const { server, files } = downloads({ [ANA]: documentOf(ANA, 'NDA', { signed_file: link }) }, { level: 'none' });
+    const [row] = filesOf(await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder }));
+    assert.match(row.error, /only files at https:\/\/zapsign\.s3\.amazonaws\.com are downloaded/);
+    assert.ok(row.error.includes(named), row.error);
+    assert.deepEqual([files(), fs.readdirSync(folder)], [[], []]);
+  });
+}
+
+test('a redirect is followed within the host of the files and nowhere else', async () => {
+  const to = (location) => new Response(null, { status: 302, headers: { location } });
+  const at = async (location) => {
+    const { server, files, sent } = downloads({ [ANA]: documentOf(ANA, 'NDA') }, { level: 'none', file: (url) => (url.includes('/moved') ? null : to(location)) });
+    const [row] = filesOf(await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder: temp('zs-pdf-') }));
+    // Left to fetch, a redirect would be followed anywhere before this server could look at it.
+    for (const { url, init } of sent) assert.equal(init.redirect, 'manual', url);
+    return { row, files: files() };
+  };
+  const away = await at('https://files.example.com/a.pdf');
+  assert.match(away.row.error, /files\.example\.com/);
+  assert.equal(away.files.length, 1);
+  assert.equal((await at('/moved.pdf')).row.error, undefined);
+  assert.match((await at('/again.pdf')).row.error, /too many times/);
+});
+
+test('what is not a PDF, is too large, is cut short or is refused leaves nothing in the folder', async () => {
+  for (const [file, why] of [
+    [() => pdfReply('<html>expired</html>'), /not a PDF/],
+    [() => pdfReply(pdfOf('x'.repeat(200))), /larger than 0\.1 KB|larger than 100 bytes/],
+    [() => pdfReply(pdfOf('x'), { 'content-length': '101' }), /larger than/],
+    [() => new Response('<Error>secret-link</Error>', { status: 403 }), /answered 403/],
+    [() => new Response(new ReadableStream({ start: (c) => { c.enqueue(Buffer.from(pdfOf('x'))); c.error(new TypeError('terminated https://secret-link')); } })), /could not be read whole \(TypeError\)/],
+    [() => { throw new TypeError('Failed to parse URL from secret-link'); }, /could not be asked for \(TypeError\)/],
+  ]) {
+    const folder = temp('zs-pdf-');
+    const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA') }, { level: 'none', file, mostBytes: 100 });
+    const r = await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder });
+    assert.match(filesOf(r)[0].error, why);
+    assert.doesNotMatch(said(r), /secret-link/);
+    assert.deepEqual(fs.readdirSync(folder), []);
+  }
+});
+
+test('a file that is already there is not written over, nor asked for', async () => {
+  const folder = temp('zs-pdf-');
+  fs.writeFileSync(path.join(folder, `${ANA}-signed.pdf`), 'mine');
+  const { server, files } = downloads({ [ANA]: documentOf(ANA, 'NDA') }, { level: 'none' });
+  const [row] = filesOf(await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder }));
+  assert.match(row.error, /there is already a doc-token-ana-signed\.pdf in the folder/);
+  assert.deepEqual([files(), fs.readFileSync(path.join(folder, `${ANA}-signed.pdf`), 'utf8')], [[], 'mine']);
+  // Also when it comes while the file is on its way.
+  const late = downloads({ [LUIS]: documentOf(LUIS, 'NDA') }, { level: 'none', file: () => { fs.writeFileSync(path.join(folder, `${LUIS}-signed.pdf`), 'mine'); } });
+  assert.match(filesOf(await modernTool(late.server, 'download_documents', { doc_tokens: [LUIS], folder }))[0].error, /there is already/);
+  assert.equal(fs.readFileSync(path.join(folder, `${LUIS}-signed.pdf`), 'utf8'), 'mine');
+  assert.equal(fs.readdirSync(folder).length, 2);
+});
+
+test('the token of an extra cannot take its file out of the folder', async () => {
+  const folder = temp('zs-pdf-');
+  const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA', { signed_file: null, extra_docs: [extraOf('../../evil-token', 'Annex')] }) }, { level: 'none' });
+  assert.match(filesOf(await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder }))[1].error, /its token is not one/);
+  assert.deepEqual(fs.readdirSync(folder), []);
+});
+
+test('the folder must be there, given whole, and is never the log', async () => {
+  const { server, seen, logRoot } = downloads({ [ANA]: documentOf(ANA, 'NDA') });
+  fs.mkdirSync(path.join(logRoot, 'sandbox'));
+  const link = path.join(temp('zs-link-'), 'to-log');
+  fs.symlinkSync(path.join(logRoot, 'sandbox'), link);
+  for (const [folder, why] of [['Downloads', /absolute path/], ['/no/such/folder', /there is no such folder/], [__filename, /not a folder/], [logRoot, /the log/], [path.join(logRoot, 'sandbox'), /the log/], [link, /the log/]]) {
+    const r = await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder });
+    assert.equal(r.result.isError, true);
+    assert.match(said(r), why);
+  }
+  for (const doc_tokens of [[], Array.from({ length: 26 }, (_, i) => `doc-token-${i}`), ['a/b']]) {
+    assert.equal((await modernTool(server, 'download_documents', { doc_tokens, folder: os.tmpdir() })).result.isError, true);
+  }
+  assert.deepEqual(seen, []);
+});
+
+// Root can write anywhere, so there it is the system's answer that is made up.
+const cannotWrite = (t, folder) => {
+  fs.chmodSync(folder, 0o500);
+  t.after(() => fs.chmodSync(folder, 0o700));
+  if (process.getuid() !== 0) return;
+  const ask = fs.accessSync;
+  t.mock.method(fs, 'accessSync', (place, mode) => {
+    if (place === folder && (mode & fs.constants.W_OK)) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    return ask(place, mode);
+  });
+};
+test('a folder that cannot be written in is known before the user is asked', async (t) => {
+  const folder = fs.realpathSync(temp('zs-pdf-'));
+  cannotWrite(t, folder);
+  for (const level of ['all', 'none']) {
+    const { server, seen, out } = downloads({ [ANA]: documentOf(ANA, 'NDA') }, { level });
+    const r = await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder });
+    assert.equal(r.result.isError, true);
+    assert.match(said(r), /that folder cannot be written in\. Nothing was downloaded\./);
+    assert.deepEqual([seen, out], [[], []]);
+  }
+});
+
+test('a file that cannot be written is not said to be one that could not be read', async (t) => {
+  const make = fs.promises.open;
+  for (const [fail, why] of [
+    [async () => { throw Object.assign(new Error('no room'), { code: 'EACCES' }); }, /^the file could not be written in the folder \(EACCES\)$/],
+    [async (...args) => { const handle = await make(...args); handle.writeFile = async () => { throw Object.assign(new Error('no room'), { code: 'ENOSPC' }); }; return handle; }, /^the file could not be written in the folder \(ENOSPC\)$/],
+  ]) {
+    const folder = temp('zs-pdf-');
+    const { mock } = t.mock.method(fs.promises, 'open', fail);
+    const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA') }, { level: 'none' });
+    const r = await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder });
+    mock.restore();
+    assert.match(filesOf(r)[0].error, why);
+    assert.deepEqual(fs.readdirSync(folder), []);
+  }
+});
+
+test('a folder that became another after the form gets nothing', async () => {
+  const { server, files } = downloads({ [ANA]: documentOf(ANA, 'NDA') });
+  const link = path.join(temp('zs-link-'), 'pdfs');
+  fs.symlinkSync(temp('zs-a-'), link);
+  const args = { doc_tokens: [ANA], folder: link };
+  const { requestState } = (await modernTool(server, 'download_documents', args)).result;
+  fs.unlinkSync(link);
+  fs.symlinkSync(temp('zs-b-'), link);
+  const r = await modernTool(server, 'download_documents', args, { inputResponses: approve, requestState }, {}, 2);
+  assert.match(said(r), /the folder is not the one the user saw/);
+  assert.deepEqual(files(), []);
+});
+
+test('it asks at the levels all and destructive, and is offered only to a client that can show its form', async () => {
+  const plain = { capabilities: {}, name: 'other' };
+  for (const [level, asks] of [['all', true], ['destructive', true], ['none', false]]) {
+    const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA') }, { level });
+    const args = { doc_tokens: [ANA], folder: temp('zs-pdf-') };
+    assert.equal((await modernTool(server, 'download_documents', args)).result.resultType, asks ? 'input_required' : 'complete', level);
+    for (const meta of [plain, { ...CLAUDE, capabilities: {} }]) {
+      const listed = (await modernCall(server, 'tools/list', {}, meta)).result.tools.some(({ name }) => name === 'download_documents');
+      assert.equal(listed, !asks, `${level} ${meta.name}`);
+      if (asks) assert.equal((await modernTool(server, 'download_documents', args, {}, meta)).error.code, -32021);
+    }
+  }
+  const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA'), [LUIS]: documentOf(LUIS, 'NDA') }, { level: 'none' });
+  assert.match(said(await modernTool(server, 'repeat_write', again('download_documents', [ANA, LUIS].map((it) => ({ doc_tokens: [it], folder: os.tmpdir() }))))), /cannot be repeated/);
+});
+
+// Answers with a file whose end waits until `open` is called.
+const slow = () => {
+  let open;
+  const gate = new Promise((resolve) => { open = resolve; });
+  const file = (url, init) => {
+    const body = new ReadableStream({
+      async start(controller) {
+        controller.enqueue(Buffer.from(pdfOf('start')));
+        init.signal.addEventListener('abort', () => controller.error(init.signal.reason));
+        await gate;
+        try { controller.enqueue(Buffer.from('end')); controller.close(); } catch { /* it was cancelled */ }
+      },
+    });
+    return new Response(body, { status: 200 });
+  };
+  return { file, open: () => open() };
+};
+// The first file is whole and the second one is not: a file on its way alone may be the first.
+const secondOnItsWay = (folder) => { const names = fs.readdirSync(folder); return names.includes(`${ANA}-signed.pdf`) && names.some((name) => name.endsWith('.part')); };
+const until = async (fits) => { for (let i = 0; i < 400 && !(await fits()); i += 1) await new Promise((resolve) => { setTimeout(resolve, 5); }); };
+
+test('a client without tasks waits for the files and hears how it goes; cancelled, the one on its way is deleted', async () => {
+  const folder = temp('zs-pdf-');
+  const { file } = slow();
+  const { server, out } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana'), [LUIS]: documentOf(LUIS, 'NDA Luis') }, { file: (url, init) => (url.includes(LUIS) ? file(url, init) : null) });
+  await call(server, 'initialize', { protocolVersion: '2025-06-18', capabilities: { elicitation: {} }, clientInfo: { name: 'Visual Studio Code', version: '1' } });
+  const pending = call(server, 'tools/call', { name: 'download_documents', arguments: { doc_tokens: [ANA, LUIS], folder }, _meta: { progressToken: 'p' } }, 9);
+  await until(() => forms(out).length > 0);
+  await answer(server, forms(out)[0], accept);
+  await until(() => secondOnItsWay(folder));
+  assert.ok(out.some((message) => message.method === 'notifications/progress' && message.params.message === '1 of 2 documents done'));
+  await server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 9 } });
+  const r = await pending;
+  assert.equal(r.result.isError, true);
+  assert.match(said(r), /^The download was cancelled\. 1 file saved in /);
+  assert.deepEqual(fs.readdirSync(folder), [`${ANA}-signed.pdf`]);
+});
+
+test('a client with tasks gets one as soon as the user approves, it says how many are done, and ends with the files', async () => {
+  const folder = fs.realpathSync(temp('zs-pdf-'));
+  const { file, open } = slow();
+  const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana'), [LUIS]: documentOf(LUIS, 'NDA Luis') }, { file: (url, init) => (url.includes(LUIS) ? file(url, init) : null) });
+  const r = await approved(server, 'download_documents', { doc_tokens: [ANA, LUIS], folder }, FOLLOWS);
+  assert.equal(r.result.resultType, 'task');
+  assert.equal(r.result.status, 'working');
+  const { taskId } = r.result;
+  const get = async () => (await taskCall(server, 'tasks/get', taskId)).result;
+  await until(async () => /^1 of 2/.test((await get()).statusMessage));
+  assert.equal((await get()).statusMessage, '1 of 2 documents done');
+  open();
+  await until(async () => (await get()).status !== 'working');
+  const ended = await get();
+  assert.equal(ended.status, 'completed');
+  assert.deepEqual(filesOf(ended).map((row) => row.path), [ANA, LUIS].map((it) => path.join(folder, `${it}-signed.pdf`)));
+  assert.deepEqual(await get(), ended);
+});
+
+test('a task that is cancelled stops, deletes what was half way, keeps what was done and says so', async () => {
+  const folder = temp('zs-pdf-');
+  const { file } = slow();
+  const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana'), [LUIS]: documentOf(LUIS, 'NDA Luis') }, { level: 'none', file: (url, init) => (url.includes(LUIS) ? file(url, init) : null) });
+  const { taskId } = (await modernTool(server, 'download_documents', { doc_tokens: [ANA, LUIS], folder }, {}, FOLLOWS)).result;
+  await until(() => secondOnItsWay(folder));
+  await taskCall(server, 'tasks/cancel', taskId);
+  const { status, statusMessage } = (await taskCall(server, 'tasks/get', taskId)).result;
+  assert.equal(status, 'cancelled');
+  assert.match(statusMessage, new RegExp(`Cancelled.*saved before: ${ANA}-signed\\.pdf`));
+  assert.deepEqual(fs.readdirSync(folder), [`${ANA}-signed.pdf`]);
+});
+
+test('after a restart, a download that had not ended is a failed task that names the files that stayed', async () => {
+  const folder = temp('zs-pdf-');
+  const { file } = slow();
+  const { server, build, seen } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana'), [LUIS]: documentOf(LUIS, 'NDA Luis') }, { level: 'none', file: (url, init) => (url.includes(LUIS) ? file(url, init) : null) });
+  const { taskId } = (await modernTool(server, 'download_documents', { doc_tokens: [ANA, LUIS], folder }, {}, FOLLOWS)).result;
+  await until(() => secondOnItsWay(folder));
+  // The first process is gone without a word: another one is asked.
+  const asked = seen.length;
+  const next = build();
+  const ended = (await taskCall(next, 'tasks/get', taskId)).result;
+  assert.equal(ended.status, 'failed');
+  assert.match(ended.error.message, new RegExp(`restarted before the download ended.*saved before: ${ANA}-signed\\.pdf`));
+  assert.equal(typeof ended.error.code, 'number');
+  assert.deepEqual(fs.readdirSync(folder), [`${ANA}-signed.pdf`]);
+  assert.equal(seen.length, asked, 'nothing is asked for again');
+  assert.equal((await taskCall(next, 'tasks/get', taskId)).result.status, 'failed');
+  await taskCall(next, 'tasks/cancel', taskId);
+  assert.equal((await taskCall(next, 'tasks/get', taskId)).result.status, 'failed');
+  await taskCall(server, 'tasks/cancel', taskId);
+});
+
+test('a download that another session is at is still going: nothing of it is deleted, and only its process ends it', async (t) => {
+  const folder = temp('zs-pdf-');
+  const { file } = slow();
+  const { server, build, logRoot } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana'), [LUIS]: documentOf(LUIS, 'NDA Luis') }, { level: 'none', file: (url, init) => (url.includes(LUIS) ? file(url, init) : null) });
+  const { taskId } = (await modernTool(server, 'download_documents', { doc_tokens: [ANA, LUIS], folder }, {}, FOLLOWS)).result;
+  await until(() => secondOnItsWay(folder));
+  const at = path.join(logRoot, 'sandbox', 'tasks', fs.readdirSync(path.join(logRoot, 'sandbox', 'tasks'))[0]);
+  const note = JSON.parse(fs.readFileSync(at, 'utf8'));
+  assert.equal(note.owner.pid, process.pid);
+  // The note as another process would have left it: first one that is alive, and then one that is not.
+  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => other.kill('SIGKILL'));
+  fs.writeFileSync(at, JSON.stringify({ ...note, owner: { ...note.owner, pid: other.pid } }));
+  const next = build();
+  const going = (await taskCall(next, 'tasks/get', taskId)).result;
+  assert.deepEqual([going.status, going.statusMessage], ['working', '1 of 2 documents done, by another session of this server: only that one can cancel it']);
+  assert.ok(secondOnItsWay(folder), 'the file on its way is still there');
+  await taskCall(next, 'tasks/cancel', taskId);
+  assert.equal((await taskCall(next, 'tasks/get', taskId)).result.status, 'working');
+  // It is asked about anew each time: what the other one ended with is what is told.
+  fs.writeFileSync(at, JSON.stringify({ ...note, status: 'cancelled', message: 'Cancelled.', owner: { ...note.owner, pid: other.pid } }));
+  assert.equal((await taskCall(build(), 'tasks/get', taskId)).result.status, 'cancelled');
+  assert.equal((await taskCall(next, 'tasks/get', taskId)).result.status, 'cancelled');
+  // A number that a process has now, in a note older than the last start of the computer, is of another one.
+  fs.writeFileSync(at, JSON.stringify({ ...note, owner: { pid: other.pid, at: 1 } }));
+  assert.equal((await taskCall(build(), 'tasks/get', taskId)).result.status, 'failed');
+  fs.writeFileSync(at, JSON.stringify({ ...note, owner: { ...note.owner, pid: other.pid } }));
+  await new Promise((resolve) => { other.once('exit', resolve); other.kill('SIGKILL'); });
+  assert.equal((await taskCall(build(), 'tasks/get', taskId)).result.status, 'failed');
+  assert.deepEqual(fs.readdirSync(folder), [`${ANA}-signed.pdf`]);
+  await taskCall(server, 'tasks/cancel', taskId);
+});
+
+test('a system that does not say when it started does not keep a download from being asked about', async (t) => {
+  const folder = temp('zs-pdf-');
+  const { file } = slow();
+  const { server, build, logRoot } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana') }, { level: 'none', file });
+  const { taskId } = (await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder }, {}, FOLLOWS)).result;
+  const at = path.join(logRoot, 'sandbox', 'tasks', fs.readdirSync(path.join(logRoot, 'sandbox', 'tasks'))[0]);
+  const note = JSON.parse(fs.readFileSync(at, 'utf8'));
+  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => other.kill('SIGKILL'));
+  // As in a sandbox that forbids it.
+  t.mock.method(os, 'uptime', () => { throw Object.assign(new Error('not permitted'), { code: 'ERR_SYSTEM_ERROR' }); });
+  fs.writeFileSync(at, JSON.stringify({ ...note, owner: { ...note.owner, pid: other.pid } }));
+  assert.equal((await taskCall(build(), 'tasks/get', taskId)).result.status, 'working');
+  await new Promise((resolve) => { other.once('exit', resolve); other.kill('SIGKILL'); });
+  assert.equal((await taskCall(build(), 'tasks/get', taskId)).result.status, 'failed');
+  await taskCall(server, 'tasks/cancel', taskId);
+});
+
+test('a download that ended keeps its result after a restart, and a made-up one is no task', async () => {
+  const { server, build } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana') }, { level: 'none' });
+  const { taskId } = (await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder: temp('zs-pdf-') }, {}, FOLLOWS)).result;
+  const get = async (from) => (await taskCall(from, 'tasks/get', taskId)).result;
+  await until(async () => (await get(server)).status !== 'working');
+  assert.deepEqual((await get(build())).result, (await get(server)).result);
+  for (const made of [taskId.replace(/\.[0-9a-f]+\./, '.0123456789abcdef.'), 'download_documents.../../x.abc', 'download_documents.CHK1.abc']) {
+    assert.equal((await taskCall(server, 'tasks/get', made)).error.code, -32602);
+  }
+});
+
+test('when the server is told to stop, downloads stop and leave nothing half way', async () => {
+  const folder = temp('zs-pdf-');
+  const { file } = slow();
+  const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana') }, { level: 'none', file });
+  await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder }, {}, FOLLOWS);
+  await until(() => fs.readdirSync(folder).length > 0);
+  server.stop();
+  assert.deepEqual(fs.readdirSync(folder), []);
+});
+
+// The real command, with a stand-in for the network put in before it starts.
+for (const [how, end] of [['is sent SIGTERM', (child) => child.kill('SIGTERM')], ['loses its client', (child) => child.stdin.end()]]) {
+  test(`the real command, when it ${how}, deletes the file on its way, and the next one says the download failed`, { timeout: 30 * 1000 }, async (t) => {
+    const folder = temp('zs-pdf-');
+    const state = temp('zs-state-');
+    const preload = path.join(temp('zs-preload-'), 'fetch.js');
+    fs.writeFileSync(preload, `
+      globalThis.fetch = async (url, { signal }) => {
+        if (!url.startsWith('${FILES_HOST}')) return new Response(${JSON.stringify(JSON.stringify(documentOf(ANA, 'NDA')))}, { status: 200 });
+        const alive = setInterval(() => {}, 1000);
+        return new Response(new ReadableStream({ start(c) { c.enqueue(Buffer.from('%PDF-1.7')); signal.addEventListener('abort', () => { clearInterval(alive); c.error(signal.reason); }); } }), { status: 200 });
+      };`);
+    const start = () => {
+      const child = spawn(process.execPath, ['--require', preload, SERVER, 'sandbox'], {
+        env: { ...withoutKeys, ZAPSIGN_SANDBOX_TOKEN: 'k-123456789', ZAPSIGN_SANDBOX_APPROVAL: 'none', XDG_STATE_HOME: state }, stdio: ['pipe', 'pipe', 'inherit'],
+      });
+      // One left alive by a test that fails would keep the tests from ending.
+      t.after(() => child.kill('SIGKILL'));
+      return child;
+    };
+    const ask = (child, method, params) => new Promise((resolve) => {
+      child.stdout.once('data', (data) => resolve(JSON.parse(data)));
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { ...params, _meta: modernMeta(FOLLOWS) } })}\n`);
+    });
+    const ended = (child) => new Promise((resolve) => { child.on('close', resolve); });
+    const first = start();
+    const { taskId } = (await ask(first, 'tools/call', { name: 'download_documents', arguments: { doc_tokens: [ANA], folder } })).result;
+    await until(() => fs.readdirSync(folder).length > 0);
+    assert.equal(fs.readdirSync(folder).length, 1);
+    const gone = ended(first);
+    end(first);
+    await gone;
+    assert.deepEqual(fs.readdirSync(folder), []);
+    const second = start();
+    const told = (await ask(second, 'tasks/get', { taskId })).result;
+    assert.equal(told.status, 'failed');
+    assert.match(told.error.message, /before the download ended\. No file had been saved/);
+    const over = ended(second);
+    second.stdin.end();
+    await over;
+  });
+}
+
+test('a task whose notes cannot be kept is not given: the call waits for the files', async () => {
+  const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana') }, { level: 'none', logRoot: path.join(__filename, 'no') });
+  const r = await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder: temp('zs-pdf-') }, {}, FOLLOWS);
+  assert.equal(r.result.resultType, 'complete');
+  assert.match(said(r), /^1 file saved/);
+});
+
+test('a file that stops coming is given up', async () => {
+  const { saveFile } = require('../lib/download.js');
+  const folder = temp('zs-pdf-');
+  const { file } = slow();
+  await assert.rejects(saveFile({
+    fetch: async (url, init) => file(url, init), link: `${FILES_HOST}/a.pdf`, host: 'zapsign.s3.amazonaws.com', folder, name: 'a.pdf', part: path.join(folder, '.a.part'), signal: new AbortController().signal, idleMs: 20,
+  }), /stopped coming/);
+  assert.deepEqual(fs.readdirSync(folder), []);
 });

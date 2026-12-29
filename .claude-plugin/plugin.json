@@ -1,7 +1,7 @@
 {
   "name": "zapsign-mcp",
-  "version": "1.2.0",
-  "description": "ZapSign e-signature API for Claude Code: reads run freely, every write asks first in a four-line form, and the model sees a filtered copy of each answer. Brings skills for sending, chasing and templating documents.",
+  "version": "1.3.0",
+  "description": "ZapSign e-signature API for Claude Code: reads run freely, every write asks first in a four-line form, and the model sees a filtered copy of each answer. Brings skills for sending, chasing, templating, investigating and checking documents, and for webhooks.",
   "author": {
     "name": "Jorge Blancas"
   },
@@ -18,7 +18,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "zapsign-mcp@1.2.0",
+        "zapsign-mcp@1.3.0",
         "sandbox"
       ],
       "env": {
@@ -30,7 +30,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "zapsign-mcp@1.2.0",
+        "zapsign-mcp@1.3.0",
         "prod"
       ],
       "env": {
