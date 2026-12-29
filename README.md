@@ -11,8 +11,10 @@ working with an AI agent without handing it your signers' personal data:
 - **Skills included.** The server brings its own instructions for whole jobs (sending a document for
   signature, chasing pending signatures, creating from a template), which Claude Code and other clients load
   when the task calls for them. See [Skills](#skills).
-- **Long work in the background.** A background check becomes an MCP task: you keep working and the agent
-  gets the result when ZapSign finishes.
+- **Long work in the background.** A background check or a download of PDFs becomes an MCP task: you keep
+  working and the agent gets the result when it ends.
+- **The signed PDFs, when you say so.** The links of the files stay hidden; `download_documents` brings the PDFs to a
+  folder of yours, after a form that says the agent will be able to read them whole.
 - **Documents by their path.** The agent says where the PDF or DOCX is and the server sends it, so the file
   never goes through the model.
 - **Two environments, the same tools.** `zapsign-sandbox` and `zapsign-prod` each have all 48. The form of a
@@ -162,7 +164,7 @@ Each environment has a variable that says which writes ask you first:
 | Value | What asks |
 | --- | --- |
 | `all` (the default) | Every write |
-| `destructive` | Only the 11 that delete, cancel, block or sign for someone |
+| `destructive` | Only the 11 that delete, cancel, block or sign for someone, and `download_documents`, which shows the agent what the filter hides |
 | `none` | Nothing |
 
 ```sh
@@ -265,6 +267,7 @@ Writes (in both environments, and each call asks first unless you [chose otherwi
 | `create_partner_account` | `POST /api/v1/partner/company/` |
 | `update_partner_payment_status` | `POST /api/v1/partner/update-payment-status/` |
 | `repeat_write` | The request of one of the writes above, once for each call of a list you approve in one form |
+| `download_documents` | `GET /api/v1/docs/{doc_token}/` and the PDF it links to, for each of up to 25 documents, into a folder of your computer. It changes nothing at ZapSign |
 
 A write takes the request's JSON as `body` and sends it to ZapSign as it is, so every option in
 [ZapSign's documentation](https://docs.zapsign.com.br) is available. That includes a document written in
@@ -290,7 +293,31 @@ In all: its status signed, send_webhook true, resign_doc false
 Nothing in it is folded away or counted as "more": when the calls do not fit, nothing is asked and the agent is
 told how many do. Your approval is for that very list, once. The calls go one by one, in order, each with the
 copy it keeps and its own line in the log, and stop at the first that fails; the agent is told which were done,
-which failed (or may have arrived without an answer) and which were not sent. It does not take `sign_in_batch`.
+which failed (or may have arrived without an answer) and which were not sent. It does not take `sign_in_batch` or
+`download_documents`, which already take many.
+
+**The PDFs of your documents.** `download_documents` takes 1 to 25 document tokens and the absolute path of a folder
+that already exists, and brings the signed PDFs (or the `original` ones), with the extra documents of each
+envelope unless told otherwise. The form says how many documents, into which folder, and that the agent will be
+able to read them whole:
+
+```
+Download 2 documents (signed, with their extras) from ZapSign PRODUCTION?
+Into "/Users/ana/Contracts/signed"
+The agent will be able to read the PDFs whole, personal data included.
+Documents (2): "NDA Ana", "NDA Luis"
+```
+
+- Files are named by the document's token (`<token>-signed.pdf`, `<token>-original.pdf`), with mode `0600`. Nothing
+  is written over, and a file gets its name only when it is whole and is a PDF. The limit is 100 MB each.
+- They come only from `https://zapsign.s3.amazonaws.com`, where ZapSign keeps them; a file at any other host is
+  refused and the answer names the host. That host never gets your API token, and the agent never gets the links.
+- The answer says for each file its path, size, SHA-256 and how many signers had signed, or why it did not come.
+- It brings what ZapSign has at that moment. A signed PDF exists before everybody has signed, and one was seen
+  without its last signature after that: the `check-signed-pdf` skill tells the agent how to look.
+- A client that follows tasks gets one as soon as you approve. This server does the work, so closing it stops the
+  download: the task then ends as failed and names the files that did come. Cancelling it stops it too. Files
+  half way are deleted. In any other client the call waits and says how it goes.
 
 **A background check** takes minutes. A client that follows MCP tasks (Claude Code 2.1.304 or newer) gets a task
 that ends with the result of `get_background_check`; it can be closed or restarted meanwhile, since the work is
@@ -310,6 +337,8 @@ key keeps its name and shows `[hidden]`, so a field ZapSign adds later is hidden
   IP addresses and location, phone fields (the last 4 digits are shown), form answers, background-check
   findings, webhook header values.
 - Errors go through the same filter.
+- **The exception is `download_documents`.** The filter does not read PDFs: the ones you approve are on your disk as
+  ZapSign has them, with names, ids and signatures, and an agent that can read that folder reads all of it.
 
 Known gaps: the signer token is shown, and it is enough to build a signing link. A phone number,
 coordinates or a date of birth written inside free text are not masked.
@@ -326,7 +355,9 @@ Every call is kept whole, with its arguments and ZapSign's full answer, in
 - `webhooks.jsonl` keeps the id of every webhook created, and is never pruned: ZapSign has no request that
   lists webhooks, and the id is the only way to delete one. `list_created_webhooks` shows it to the agent
   (id, type, date and the URL without its query), and a webhook deleted with `delete_webhook` is marked there.
-  It knows nothing of the webhooks created in ZapSign's panel or on another computer.
+  It knows nothing of the webhooks created in ZapSign's panel or on another computer;
+- `tasks/` holds a small file for each download given as a task: the folder, the names of the files saved and,
+  at the end, the answer. They also go after 30 days.
 
 The answer the agent gets names the log entry's id, never the folder. To read an entry whole, run this in your
 own terminal with that id:

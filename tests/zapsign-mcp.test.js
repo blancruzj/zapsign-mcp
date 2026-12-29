@@ -207,6 +207,7 @@ const LOCAL = {
   get_documents_status: { reads: true },
   list_created_webhooks: { reads: true },
   repeat_write: { reads: false },
+  download_documents: { reads: false },
 };
 const LOCAL_READS = Object.keys(LOCAL).filter((name) => LOCAL[name].reads);
 const LOCAL_WRITES = Object.keys(LOCAL).filter((name) => !LOCAL[name].reads);
@@ -2686,4 +2687,408 @@ test('a write that gives a task on its own gives its first answer when repeated'
   const r = await approved(server, 'repeat_write', again('create_background_check', calls), FOLLOWS);
   assert.equal(r.result.resultType, 'complete');
   assert.match(said(r), /^All 2 calls of create_background_check were done\./);
+});
+
+// download_documents: the PDFs themselves, in a folder of this computer.
+const FILES_HOST = 'https://zapsign.s3.amazonaws.com';
+const pdfOf = (name) => `%PDF-1.7\n${name}`;
+const sha = (text) => require('node:crypto').createHash('sha256').update(text).digest('hex');
+const pdfReply = (text, headers = {}) => new Response(text, { status: 200, headers: { 'content-type': 'application/pdf', ...headers } });
+// A ZapSign with these documents and the host of its files. `file` may answer for a file instead.
+const downloads = (documents, { file, ...over } = {}) => {
+  const seen = [];
+  const sent = [];
+  const out = [];
+  const logRoot = temp('zs-');
+  const fetch = async (url, init = {}) => {
+    const { hostname, pathname } = new URL(url);
+    sent.push({ url, init });
+    if (hostname === 'sandbox.api.zapsign.com.br') {
+      const token = pathname.split('/')[4];
+      seen.push(`document ${token}`);
+      const it = documents[token];
+      return it === undefined ? reply(404, { detail: 'Not found.' })() : reply(200, typeof it === 'function' ? it() : it)();
+    }
+    seen.push(`file ${hostname}${pathname}`);
+    const special = file && await file(url, init);
+    return special || pdfReply(pdfOf(pathname));
+  };
+  const build = (more = {}) => quiet({ readKey: () => 'k-123456789', toClient: (message) => out.push(message), fetch, logRoot, ...over, ...more });
+  return { seen, sent, out, logRoot, server: build(), build, files: () => seen.filter((line) => line.startsWith('file ')) };
+};
+const ANA = 'doc-token-ana';
+const LUIS = 'doc-token-luis';
+const EXTRA = 'doc-token-extra';
+const documentOf = (token, name, over = {}) => ({
+  token, name, status: 'pending', original_file: `${FILES_HOST}/${token}/original.pdf?Signature=secret-link`, signed_file: `${FILES_HOST}/${token}/signed.pdf?Signature=secret-link`,
+  extra_docs: [], signers: [{ token: 's-1', name: 'Ana', status: 'signed' }, { token: 's-2', name: 'Luis', status: 'new' }], ...over,
+});
+const extraOf = (token, name) => ({ token, name, original_file: `${FILES_HOST}/${token}/original.pdf`, signed_file: `${FILES_HOST}/${token}/signed.pdf` });
+const filesOf = (r) => JSON.parse(said(r).split('\n\n')[1]);
+
+test('download_documents asks first, saying what the agent will be able to read, how many and where', async () => {
+  const folder = temp('zs-pdf-');
+  const { server, files } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana'), [LUIS]: documentOf(LUIS, 'NDA Luis') });
+  const r = await modernTool(server, 'download_documents', { doc_tokens: [ANA, LUIS], folder });
+  const { message, requestedSchema } = confirmOf(r).params;
+  assert.equal(message, [
+    'Download 2 documents (signed, with their extras) from ZapSign sandbox?',
+    `Into "${fs.realpathSync(folder)}"`,
+    'The agent will be able to read the PDFs whole, personal data included.',
+    'Documents (2): "NDA Ana", "NDA Luis"',
+    '',
+    'Answer Yes (or tick the box) and submit to download them. No, declining or closing this downloads nothing.',
+  ].join('\n'));
+  assert.equal(requestedSchema.properties.confirm.title, 'Download to this computer (sandbox)');
+  assert.deepEqual([files(), fs.readdirSync(folder)], [[], []]);
+  const no = await modernTool(server, 'download_documents', { doc_tokens: [ANA, LUIS], folder }, { inputResponses: { confirm: { action: 'decline' } }, requestState: r.result.requestState }, {}, 2);
+  assert.match(said(no), /the user declined it, so nothing was downloaded\.$/);
+  assert.deepEqual([files(), fs.readdirSync(folder)], [[], []]);
+});
+
+test('each file goes to the folder, closed to others, and the answer says its path, size, digest and who has signed, never its link', async () => {
+  const folder = fs.realpathSync(temp('zs-pdf-'));
+  const { server, sent, logRoot } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana', { extra_docs: [extraOf(EXTRA, 'Annex')] }) });
+  const r = await approved(server, 'download_documents', { doc_tokens: [ANA], folder });
+  assert.equal(r.result.isError, undefined);
+  assert.match(said(r), /^2 files saved in /);
+  const names = [`${ANA}-signed.pdf`, `${EXTRA}-signed.pdf`];
+  assert.deepEqual(fs.readdirSync(folder).sort(), [...names].sort());
+  assert.deepEqual(filesOf(r), [[ANA, 'NDA Ana', {}], [EXTRA, 'Annex', { extra_document_of: ANA }]].map(([token, name, extra], i) => {
+    const text = pdfOf(`/${token}/signed.pdf`);
+    assert.equal(fs.readFileSync(path.join(folder, names[i]), 'utf8'), text);
+    assert.equal(fs.statSync(path.join(folder, names[i])).mode & 0o777, 0o600);
+    return { token, name, ...extra, path: path.join(folder, names[i]), bytes: text.length, sha256: sha(text), signed: '1 of 2' };
+  }));
+  // The key goes to ZapSign's API only, and the link to nobody but the host of the files.
+  for (const { url, init } of sent.filter(({ url }) => url.startsWith(FILES_HOST))) assert.doesNotMatch(JSON.stringify([url, init.headers ?? {}]), /k-123456789|authorization/i);
+  assert.doesNotMatch(JSON.stringify(r), /secret-link|amazonaws/);
+  const kept = lines(logRoot).at(-1);
+  assert.deepEqual([kept.tool, kept.arguments.doc_tokens, kept.response.length], ['download_documents', [ANA], 2]);
+});
+
+test('the original version and no extras, when that is what was asked for', async () => {
+  const folder = temp('zs-pdf-');
+  const { server, files } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana', { extra_docs: [extraOf(EXTRA, 'Annex')] }) });
+  const args = { doc_tokens: [ANA], folder, version: 'original', include_extras: false };
+  assert.match(confirmOf(await modernTool(server, 'download_documents', args)).params.message, /^Download 1 document \(original, without extras\) from/);
+  await approved(server, 'download_documents', args);
+  assert.deepEqual(files(), [`file zapsign.s3.amazonaws.com/${ANA}/original.pdf`]);
+  assert.deepEqual(fs.readdirSync(folder), [`${ANA}-original.pdf`]);
+});
+
+test('each document is asked for right before its files, and again when its links are over a minute old', async () => {
+  let time = Date.parse('2026-10-09T12:00:00Z');
+  const { server, seen } = downloads(
+    { [ANA]: documentOf(ANA, 'NDA', { extra_docs: [extraOf(EXTRA, 'Annex')] }), [LUIS]: documentOf(LUIS, 'NDA') },
+    { level: 'none', now: () => new Date(time), file: () => { time += 61 * 1000; } },
+  );
+  await modernTool(server, 'download_documents', { doc_tokens: [ANA, LUIS, ANA], folder: temp('zs-pdf-') });
+  assert.deepEqual(seen, [
+    `document ${ANA}`, `file zapsign.s3.amazonaws.com/${ANA}/signed.pdf`, `document ${ANA}`, `file zapsign.s3.amazonaws.com/${EXTRA}/signed.pdf`,
+    `document ${LUIS}`, `file zapsign.s3.amazonaws.com/${LUIS}/signed.pdf`,
+  ]);
+});
+
+test('an extra asked for by its own token says of which envelope it is, and who has signed that', async () => {
+  const { server } = downloads({ [EXTRA]: { ...extraOf(EXTRA, 'Annex'), parent_doc_token: ANA }, [ANA]: documentOf(ANA, 'NDA') }, { level: 'none' });
+  const [row] = filesOf(await modernTool(server, 'download_documents', { doc_tokens: [EXTRA], folder: temp('zs-pdf-') }));
+  assert.deepEqual([row.token, row.extra_document_of, row.signed, row.error], [EXTRA, ANA, '1 of 2', undefined]);
+});
+
+test('one that cannot be downloaded says why and the others still come; only when none comes is it an error', async () => {
+  const folder = temp('zs-pdf-');
+  const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana', { signed_file: null }), [LUIS]: documentOf(LUIS, 'NDA Luis') }, { level: 'none' });
+  const r = await modernTool(server, 'download_documents', { doc_tokens: [ANA, 'no-such-token', LUIS], folder });
+  assert.equal(r.result.isError, undefined);
+  assert.match(said(r), /^1 file saved in .*; 2 not\./);
+  const [none, missing, fine] = filesOf(r);
+  assert.match(none.error, /^ZapSign gives no signed file for it now \(signed_file is null\)$/);
+  assert.equal(missing.error, 'ZapSign answered 404');
+  assert.equal(fine.error, undefined);
+  const nothing = await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder });
+  assert.equal(nothing.result.isError, true);
+  assert.match(said(nothing), /^No file was saved\./);
+});
+
+for (const [why, link, named] of [
+  ['another host', 'https://files.example.com/a.pdf', 'files.example.com'],
+  ['a host that only starts like it', 'https://zapsign.s3.amazonaws.com.example.com/a.pdf', 'zapsign.s3.amazonaws.com.example.com'],
+  ['another bucket', 'https://other.s3.amazonaws.com/a.pdf', 'other.s3.amazonaws.com'],
+  ['plain HTTP', 'http://zapsign.s3.amazonaws.com/a.pdf', 'http://zapsign.s3.amazonaws.com'],
+  ['another port', 'https://zapsign.s3.amazonaws.com:8443/a.pdf', 'zapsign.s3.amazonaws.com:8443'],
+  ['a user in the address', 'https://user:pass@zapsign.s3.amazonaws.com/a.pdf', 'zapsign.s3.amazonaws.com'],
+  ['a file of this computer', 'file:///etc/passwd', 'file:'],
+  ['something that is no address', 'not a link', 'not an address'],
+]) {
+  test(`a file at ${why} is refused and named, and never asked for`, async () => {
+    const folder = temp('zs-pdf-');
+    const { server, files } = downloads({ [ANA]: documentOf(ANA, 'NDA', { signed_file: link }) }, { level: 'none' });
+    const [row] = filesOf(await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder }));
+    assert.match(row.error, /only files at https:\/\/zapsign\.s3\.amazonaws\.com are downloaded/);
+    assert.ok(row.error.includes(named), row.error);
+    assert.deepEqual([files(), fs.readdirSync(folder)], [[], []]);
+  });
+}
+
+test('a redirect is followed within the host of the files and nowhere else', async () => {
+  const to = (location) => new Response(null, { status: 302, headers: { location } });
+  const at = async (location) => {
+    const { server, files } = downloads({ [ANA]: documentOf(ANA, 'NDA') }, { level: 'none', file: (url) => (url.includes('/moved') ? null : to(location)) });
+    return { row: filesOf(await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder: temp('zs-pdf-') }))[0], files: files() };
+  };
+  const away = await at('https://files.example.com/a.pdf');
+  assert.match(away.row.error, /files\.example\.com/);
+  assert.equal(away.files.length, 1);
+  assert.equal((await at('/moved.pdf')).row.error, undefined);
+  assert.match((await at('/again.pdf')).row.error, /too many times/);
+});
+
+test('what is not a PDF, is too large, is cut short or is refused leaves nothing in the folder', async () => {
+  for (const [file, why] of [
+    [() => pdfReply('<html>expired</html>'), /not a PDF/],
+    [() => pdfReply(pdfOf('x'.repeat(200))), /larger than 0\.1 KB|larger than 100 bytes/],
+    [() => pdfReply(pdfOf('x'), { 'content-length': '101' }), /larger than/],
+    [() => new Response('<Error>secret-link</Error>', { status: 403 }), /answered 403/],
+    [() => new Response(new ReadableStream({ start: (c) => { c.enqueue(Buffer.from(pdfOf('x'))); c.error(new TypeError('terminated https://secret-link')); } })), /could not be read whole \(TypeError\)/],
+    [() => { throw new TypeError('Failed to parse URL from secret-link'); }, /could not be asked for \(TypeError\)/],
+  ]) {
+    const folder = temp('zs-pdf-');
+    const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA') }, { level: 'none', file, mostBytes: 100 });
+    const r = await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder });
+    assert.match(filesOf(r)[0].error, why);
+    assert.doesNotMatch(said(r), /secret-link/);
+    assert.deepEqual(fs.readdirSync(folder), []);
+  }
+});
+
+test('a file that is already there is not written over, nor asked for', async () => {
+  const folder = temp('zs-pdf-');
+  fs.writeFileSync(path.join(folder, `${ANA}-signed.pdf`), 'mine');
+  const { server, files } = downloads({ [ANA]: documentOf(ANA, 'NDA') }, { level: 'none' });
+  const [row] = filesOf(await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder }));
+  assert.match(row.error, /there is already a doc-token-ana-signed\.pdf in the folder/);
+  assert.deepEqual([files(), fs.readFileSync(path.join(folder, `${ANA}-signed.pdf`), 'utf8')], [[], 'mine']);
+  // Also when it comes while the file is on its way.
+  const late = downloads({ [LUIS]: documentOf(LUIS, 'NDA') }, { level: 'none', file: () => { fs.writeFileSync(path.join(folder, `${LUIS}-signed.pdf`), 'mine'); } });
+  assert.match(filesOf(await modernTool(late.server, 'download_documents', { doc_tokens: [LUIS], folder }))[0].error, /there is already/);
+  assert.equal(fs.readFileSync(path.join(folder, `${LUIS}-signed.pdf`), 'utf8'), 'mine');
+  assert.equal(fs.readdirSync(folder).length, 2);
+});
+
+test('the token of an extra cannot take its file out of the folder', async () => {
+  const folder = temp('zs-pdf-');
+  const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA', { signed_file: null, extra_docs: [extraOf('../../evil-token', 'Annex')] }) }, { level: 'none' });
+  assert.match(filesOf(await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder }))[1].error, /its token is not one/);
+  assert.deepEqual(fs.readdirSync(folder), []);
+});
+
+test('the folder must be there, given whole, and is never the log', async () => {
+  const { server, seen, logRoot } = downloads({ [ANA]: documentOf(ANA, 'NDA') });
+  fs.mkdirSync(path.join(logRoot, 'sandbox'));
+  const link = path.join(temp('zs-link-'), 'to-log');
+  fs.symlinkSync(path.join(logRoot, 'sandbox'), link);
+  for (const [folder, why] of [['Downloads', /absolute path/], ['/no/such/folder', /there is no such folder/], [__filename, /not a folder/], [logRoot, /the log/], [path.join(logRoot, 'sandbox'), /the log/], [link, /the log/]]) {
+    const r = await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder });
+    assert.equal(r.result.isError, true);
+    assert.match(said(r), why);
+  }
+  for (const doc_tokens of [[], Array.from({ length: 26 }, (_, i) => `doc-token-${i}`), ['a/b']]) {
+    assert.equal((await modernTool(server, 'download_documents', { doc_tokens, folder: os.tmpdir() })).result.isError, true);
+  }
+  assert.deepEqual(seen, []);
+});
+
+test('a folder that became another after the form gets nothing', async () => {
+  const { server, files } = downloads({ [ANA]: documentOf(ANA, 'NDA') });
+  const link = path.join(temp('zs-link-'), 'pdfs');
+  fs.symlinkSync(temp('zs-a-'), link);
+  const args = { doc_tokens: [ANA], folder: link };
+  const { requestState } = (await modernTool(server, 'download_documents', args)).result;
+  fs.unlinkSync(link);
+  fs.symlinkSync(temp('zs-b-'), link);
+  const r = await modernTool(server, 'download_documents', args, { inputResponses: approve, requestState }, {}, 2);
+  assert.match(said(r), /the folder is not the one the user saw/);
+  assert.deepEqual(files(), []);
+});
+
+test('it asks at the levels all and destructive, and is offered only to a client that can show its form', async () => {
+  const plain = { capabilities: {}, name: 'other' };
+  for (const [level, asks] of [['all', true], ['destructive', true], ['none', false]]) {
+    const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA') }, { level });
+    const args = { doc_tokens: [ANA], folder: temp('zs-pdf-') };
+    assert.equal((await modernTool(server, 'download_documents', args)).result.resultType, asks ? 'input_required' : 'complete', level);
+    for (const meta of [plain, { ...CLAUDE, capabilities: {} }]) {
+      const listed = (await modernCall(server, 'tools/list', {}, meta)).result.tools.some(({ name }) => name === 'download_documents');
+      assert.equal(listed, !asks, `${level} ${meta.name}`);
+      if (asks) assert.equal((await modernTool(server, 'download_documents', args, {}, meta)).error.code, -32021);
+    }
+  }
+  const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA'), [LUIS]: documentOf(LUIS, 'NDA') }, { level: 'none' });
+  assert.match(said(await modernTool(server, 'repeat_write', again('download_documents', [ANA, LUIS].map((it) => ({ doc_tokens: [it], folder: os.tmpdir() }))))), /cannot be repeated/);
+});
+
+// Answers with a file whose end waits until `open` is called.
+const slow = () => {
+  let open;
+  const gate = new Promise((resolve) => { open = resolve; });
+  const file = (url, init) => {
+    const body = new ReadableStream({
+      async start(controller) {
+        controller.enqueue(Buffer.from(pdfOf('start')));
+        init.signal.addEventListener('abort', () => controller.error(init.signal.reason));
+        await gate;
+        try { controller.enqueue(Buffer.from('end')); controller.close(); } catch { /* it was cancelled */ }
+      },
+    });
+    return new Response(body, { status: 200 });
+  };
+  return { file, open: () => open() };
+};
+const until = async (fits) => { for (let i = 0; i < 400 && !(await fits()); i += 1) await new Promise((resolve) => { setTimeout(resolve, 5); }); };
+
+test('a client without tasks waits for the files and hears how it goes; cancelled, the one on its way is deleted', async () => {
+  const folder = temp('zs-pdf-');
+  const { file } = slow();
+  const { server, out } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana'), [LUIS]: documentOf(LUIS, 'NDA Luis') }, { file: (url, init) => (url.includes(LUIS) ? file(url, init) : null) });
+  await call(server, 'initialize', { protocolVersion: '2025-06-18', capabilities: { elicitation: {} }, clientInfo: { name: 'Visual Studio Code', version: '1' } });
+  const pending = call(server, 'tools/call', { name: 'download_documents', arguments: { doc_tokens: [ANA, LUIS], folder }, _meta: { progressToken: 'p' } }, 9);
+  await until(() => forms(out).length > 0);
+  await answer(server, forms(out)[0], accept);
+  await until(() => fs.readdirSync(folder).some((name) => name.endsWith('.part')));
+  assert.ok(out.some((message) => message.method === 'notifications/progress' && message.params.message === '1 of 2 documents done'));
+  await server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 9 } });
+  const r = await pending;
+  assert.equal(r.result.isError, true);
+  assert.match(said(r), /^The download was cancelled\. 1 file saved in /);
+  assert.deepEqual(fs.readdirSync(folder), [`${ANA}-signed.pdf`]);
+});
+
+test('a client with tasks gets one as soon as the user approves, it says how many are done, and ends with the files', async () => {
+  const folder = fs.realpathSync(temp('zs-pdf-'));
+  const { file, open } = slow();
+  const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana'), [LUIS]: documentOf(LUIS, 'NDA Luis') }, { file: (url, init) => (url.includes(LUIS) ? file(url, init) : null) });
+  const r = await approved(server, 'download_documents', { doc_tokens: [ANA, LUIS], folder }, FOLLOWS);
+  assert.equal(r.result.resultType, 'task');
+  assert.equal(r.result.status, 'working');
+  const { taskId } = r.result;
+  const get = async () => (await taskCall(server, 'tasks/get', taskId)).result;
+  await until(async () => /^1 of 2/.test((await get()).statusMessage));
+  assert.equal((await get()).statusMessage, '1 of 2 documents done');
+  open();
+  await until(async () => (await get()).status !== 'working');
+  const ended = await get();
+  assert.equal(ended.status, 'completed');
+  assert.deepEqual(filesOf(ended).map((row) => row.path), [ANA, LUIS].map((it) => path.join(folder, `${it}-signed.pdf`)));
+  assert.deepEqual(await get(), ended);
+});
+
+test('a task that is cancelled stops, deletes what was half way, keeps what was done and says so', async () => {
+  const folder = temp('zs-pdf-');
+  const { file } = slow();
+  const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana'), [LUIS]: documentOf(LUIS, 'NDA Luis') }, { level: 'none', file: (url, init) => (url.includes(LUIS) ? file(url, init) : null) });
+  const { taskId } = (await modernTool(server, 'download_documents', { doc_tokens: [ANA, LUIS], folder }, {}, FOLLOWS)).result;
+  await until(() => fs.readdirSync(folder).some((name) => name.endsWith('.part')));
+  await taskCall(server, 'tasks/cancel', taskId);
+  const { status, statusMessage } = (await taskCall(server, 'tasks/get', taskId)).result;
+  assert.equal(status, 'cancelled');
+  assert.match(statusMessage, new RegExp(`Cancelled.*saved before: ${ANA}-signed\\.pdf`));
+  assert.deepEqual(fs.readdirSync(folder), [`${ANA}-signed.pdf`]);
+});
+
+test('after a restart, a download that had not ended is a failed task that names the files that stayed', async () => {
+  const folder = temp('zs-pdf-');
+  const { file } = slow();
+  const { server, build, seen } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana'), [LUIS]: documentOf(LUIS, 'NDA Luis') }, { level: 'none', file: (url, init) => (url.includes(LUIS) ? file(url, init) : null) });
+  const { taskId } = (await modernTool(server, 'download_documents', { doc_tokens: [ANA, LUIS], folder }, {}, FOLLOWS)).result;
+  await until(() => fs.readdirSync(folder).some((name) => name.endsWith('.part')));
+  // The first process is gone without a word: another one is asked.
+  const asked = seen.length;
+  const next = build();
+  const ended = (await taskCall(next, 'tasks/get', taskId)).result;
+  assert.equal(ended.status, 'failed');
+  assert.match(ended.error.message, new RegExp(`restarted before the download ended.*saved before: ${ANA}-signed\\.pdf`));
+  assert.equal(typeof ended.error.code, 'number');
+  assert.deepEqual(fs.readdirSync(folder), [`${ANA}-signed.pdf`]);
+  assert.equal(seen.length, asked, 'nothing is asked for again');
+  assert.equal((await taskCall(next, 'tasks/get', taskId)).result.status, 'failed');
+  await taskCall(next, 'tasks/cancel', taskId);
+  assert.equal((await taskCall(next, 'tasks/get', taskId)).result.status, 'failed');
+  await taskCall(server, 'tasks/cancel', taskId);
+});
+
+test('a download that ended keeps its result after a restart, and a made-up one is no task', async () => {
+  const { server, build } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana') }, { level: 'none' });
+  const { taskId } = (await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder: temp('zs-pdf-') }, {}, FOLLOWS)).result;
+  const get = async (from) => (await taskCall(from, 'tasks/get', taskId)).result;
+  await until(async () => (await get(server)).status !== 'working');
+  assert.deepEqual((await get(build())).result, (await get(server)).result);
+  for (const made of [taskId.replace(/\.[0-9a-f]+\./, '.0123456789abcdef.'), 'download_documents.../../x.abc', 'download_documents.CHK1.abc']) {
+    assert.equal((await taskCall(server, 'tasks/get', made)).error.code, -32602);
+  }
+});
+
+test('when the server is told to stop, downloads stop and leave nothing half way', async () => {
+  const folder = temp('zs-pdf-');
+  const { file } = slow();
+  const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana') }, { level: 'none', file });
+  await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder }, {}, FOLLOWS);
+  await until(() => fs.readdirSync(folder).length > 0);
+  server.stop();
+  assert.deepEqual(fs.readdirSync(folder), []);
+});
+
+// The real command, with a stand-in for the network put in before it starts.
+for (const [how, end] of [['is sent SIGTERM', (child) => child.kill('SIGTERM')], ['loses its client', (child) => child.stdin.end()]]) {
+  test(`the real command, when it ${how}, deletes the file on its way, and the next one says the download failed`, async () => {
+    const folder = temp('zs-pdf-');
+    const state = temp('zs-state-');
+    const preload = path.join(temp('zs-preload-'), 'fetch.js');
+    fs.writeFileSync(preload, `
+      globalThis.fetch = async (url, { signal }) => {
+        if (!url.startsWith('${FILES_HOST}')) return new Response(${JSON.stringify(JSON.stringify(documentOf(ANA, 'NDA')))}, { status: 200 });
+        const alive = setInterval(() => {}, 1000);
+        return new Response(new ReadableStream({ start(c) { c.enqueue(Buffer.from('%PDF-1.7')); signal.addEventListener('abort', () => { clearInterval(alive); c.error(signal.reason); }); } }), { status: 200 });
+      };`);
+    const start = () => require('node:child_process').spawn(process.execPath, ['--require', preload, SERVER, 'sandbox'], {
+      env: { ...withoutKeys, ZAPSIGN_SANDBOX_TOKEN: 'k-123456789', ZAPSIGN_SANDBOX_APPROVAL: 'none', XDG_STATE_HOME: state }, stdio: ['pipe', 'pipe', 'inherit'],
+    });
+    const ask = (child, method, params) => new Promise((resolve) => {
+      child.stdout.once('data', (data) => resolve(JSON.parse(data)));
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { ...params, _meta: modernMeta(FOLLOWS) } })}\n`);
+    });
+    const ended = (child) => new Promise((resolve) => { child.on('close', resolve); });
+    const first = start();
+    const { taskId } = (await ask(first, 'tools/call', { name: 'download_documents', arguments: { doc_tokens: [ANA], folder } })).result;
+    await until(() => fs.readdirSync(folder).length > 0);
+    assert.equal(fs.readdirSync(folder).length, 1);
+    const gone = ended(first);
+    end(first);
+    await gone;
+    assert.deepEqual(fs.readdirSync(folder), []);
+    const second = start();
+    const told = (await ask(second, 'tasks/get', { taskId })).result;
+    assert.equal(told.status, 'failed');
+    assert.match(told.error.message, /before the download ended\. No file had been saved/);
+    const over = ended(second);
+    second.stdin.end();
+    await over;
+  });
+}
+
+test('a task whose notes cannot be kept is not given: the call waits for the files', async () => {
+  const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana') }, { level: 'none', logRoot: path.join(__filename, 'no') });
+  const r = await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder: temp('zs-pdf-') }, {}, FOLLOWS);
+  assert.equal(r.result.resultType, 'complete');
+  assert.match(said(r), /^1 file saved/);
+});
+
+test('a file that stops coming is given up', async () => {
+  const { saveFile } = require('../lib/download.js');
+  const folder = temp('zs-pdf-');
+  const { file } = slow();
+  await assert.rejects(saveFile({
+    fetch: async (url, init) => file(url, init), link: `${FILES_HOST}/a.pdf`, host: 'zapsign.s3.amazonaws.com', folder, name: 'a.pdf', part: path.join(folder, '.a.part'), signal: new AbortController().signal, idleMs: 20,
+  }), /stopped coming/);
+  assert.deepEqual(fs.readdirSync(folder), []);
 });
