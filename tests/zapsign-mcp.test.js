@@ -381,6 +381,16 @@ test('in an error, a list shows only texts that read as messages, and a hidden p
   for (const kept of ['CPF inválido', '******9999']) assert.ok(text.includes(kept), `${kept} is missing from the answer`);
 });
 
+// How a signer proves who they are, how many tries they have and whether they ever opened the
+// document: settings and an event, not who the signer is.
+test('the agent sees who runs a signer\'s identity check, their tries and when they first opened the document', async () => {
+  const signer = { kyc_provider: 'provider-a', liveness_provider: 'provider-b', max_auth_attempts: 3, first_opened_at: '2026-10-02T08:55:00Z', kyc_answer: 'x-42' };
+  const text = await answerText(quiet({ readKey: () => 'k', fetch: reply(200, { signers: [signer] }) }));
+  for (const kept of ['"kyc_provider": "provider-a"', '"liveness_provider": "provider-b"', '"max_auth_attempts": 3', '"first_opened_at": "2026-10-02T08:55:00Z"', '"kyc_answer": "[hidden]"']) {
+    assert.ok(text.includes(kept), `${kept} is missing from the answer`);
+  }
+});
+
 test('a hidden value stays hidden when ZapSign sends it as an object or a list', async () => {
   const body = {
     answers: [{ variable: 'DOMICILIO', value: { description: 'Av. Reforma 222' } }],
