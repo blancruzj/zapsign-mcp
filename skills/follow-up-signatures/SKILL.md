@@ -7,7 +7,14 @@ description: Find ZapSign documents that are still waiting for a signature, see 
 
 ## 1. Find what is pending
 
-`list_documents` with `status: "pending"`, newest first. It gives one page at a time: keep asking for the next `page` while the answer has a `next`. Narrow it with `created_from`, `created_to`, `folder_path`, `created_by` or `external_id` when the user said which documents.
+`list_documents` with `status: "pending"` and either `sort_order: "desc"` or a whole range, `created_from` with `created_to`. Without `sort_order` the oldest come first, and one date alone is refused. Narrow it with `folder_path`, `created_by` or `external_id` when the user said which documents.
+
+It gives one page at a time: keep asking for the next `page` while the answer has a `next`. When `count` says there are many pages, agree on a range of dates with the user before reading them all.
+
+Not every row is a pending document:
+
+- `deleted: true` is a document someone deleted. Leave it out: its `status` is the one it had.
+- An extra document of an envelope is a row of its own and stays `pending` even when its envelope was signed or cancelled. The list does not say which rows are extras. `get_document` does: an extra has a `parent_doc_token` and no status or signers. Go by the status of the document that token names, and count the envelope once.
 
 The list does not say who is missing. Read each document you need with `get_document`.
 

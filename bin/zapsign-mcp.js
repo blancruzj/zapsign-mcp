@@ -141,7 +141,7 @@ const TOOLS = [
   read('get_document', '/api/v1/docs/{doc_token}/',
     'One document by its token: status, dates, and each signer with their status and signed_at.'),
   read('list_documents', '/api/v1/docs/',
-    'Documents of the account, one page at a time, newest first unless sort_order says otherwise.', {
+    'Documents of the account, one page at a time, the oldest first unless sort_order is desc. created_from and created_to go together: to see from one day on, give today as the other. A deleted document is listed too, with deleted: true and the status it had. Each extra document of an envelope is a row of its own that does not say so and stays pending whatever becomes of its envelope: get_document of an extra gives only its name, its files and parent_doc_token, the envelope whose status counts. A refused document is asked for as refused and comes back as recusado.', {
       page: { type: 'integer', minimum: 1 },
       status: { type: 'string', enum: ['pending', 'signed', 'refused'] },
       external_id: { type: 'string' },
@@ -150,7 +150,8 @@ const TOOLS = [
       created_from: { type: 'string', description: 'YYYY-MM-DD' },
       created_to: { type: 'string', description: 'YYYY-MM-DD' },
       sort_order: { type: 'string', enum: ['asc', 'desc'] },
-    }),
+      // One date alone is ignored by ZapSign without an error, and every document comes back.
+    }, { together: ['created_from', 'created_to'], alone: 'with only one ZapSign ignores it and lists every document of the account' }),
   read('get_document_audit_trail', '/api/v1/docs/signer-log/{doc_token}',
     'What happened to a document, event by event: who did what, when, and how they were authenticated.'),
   read('get_signer', '/api/v1/signers/{signer_token}/',
@@ -359,6 +360,10 @@ function problem(tool, args) {
   for (const [name, value] of Object.entries(args)) {
     const wrong = value === undefined ? null : misfit(`'${name}'`, value, rules[name]);
     if (wrong) return wrong;
+  }
+  if (tool.together) {
+    const missing = tool.together.filter((name) => args[name] === undefined);
+    if (missing.length > 0 && missing.length < tool.together.length) return `${tool.together.map((name) => `'${name}'`).join(' and ')} go together: ${tool.alone}`;
   }
   if (tool.file && !tool.upload && args.file_path !== undefined) {
     const twice = SOURCES.find((name) => Object.hasOwn(args.body, name));

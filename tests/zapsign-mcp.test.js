@@ -219,6 +219,24 @@ test('an argument the tool does not document is refused, not passed on', async (
   assert.match(r.result.content[0].text, /download_pdf/);
 });
 
+// ZapSign ignores one date without the other, and answers with every document of the account.
+test('list_documents takes both dates or none: one alone is refused before any request', async () => {
+  for (const args of [{ created_from: '2026-10-01' }, { created_to: '2026-10-09' }, { created_from: '2026-10-01', status: 'pending' }]) {
+    const r = await tool(quiet(), 'list_documents', args);
+    assert.equal(r.result.isError, true);
+    assert.match(r.result.content[0].text, /'created_from' and 'created_to' go together.*every document/);
+  }
+  const { server, asked } = asking();
+  assert.equal((await tool(server, 'list_documents', { created_from: '2026-10-01', created_to: '2026-10-09' })).result.isError, undefined);
+  assert.deepEqual(asked, ['GET https://sandbox.api.zapsign.com.br/api/v1/docs/?created_from=2026-10-01&created_to=2026-10-09']);
+});
+
+test('list_documents says what its answer holds: the oldest first, deleted ones, extras on their own and refused as recusado', async () => {
+  const { description } = (await call(quiet(), 'tools/list')).result.tools.find((listed) => listed.name === 'list_documents');
+  for (const said of ['oldest first', 'sort_order', 'deleted: true', 'parent_doc_token', 'recusado']) assert.ok(description.includes(said), said);
+  assert.doesNotMatch(description, /newest first/);
+});
+
 test('an argument of the wrong kind is refused before any request', async () => {
   assert.equal((await tool(quiet(), 'list_documents', { page: 'two' })).result.isError, true);
   assert.equal((await tool(quiet(), 'list_documents', { status: 'deleted' })).result.isError, true);
