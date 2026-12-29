@@ -1,7 +1,7 @@
 {
   "name": "zapsign-mcp",
   "version": "1.2.0",
-  "description": "ZapSign e-signature API for Claude Code: reads run freely, every write asks first, and the model sees a filtered copy of each answer.",
+  "description": "ZapSign e-signature API for Claude Code: reads run freely, every write asks first in a four-line form, and the model sees a filtered copy of each answer. Brings skills for sending, chasing and templating documents.",
   "author": {
     "name": "Jorge Blancas"
   },
@@ -22,7 +22,8 @@
         "sandbox"
       ],
       "env": {
-        "ZAPSIGN_SANDBOX_TOKEN": "${ZAPSIGN_SANDBOX_TOKEN:-}"
+        "ZAPSIGN_SANDBOX_TOKEN": "${ZAPSIGN_SANDBOX_TOKEN:-}",
+        "ZAPSIGN_SANDBOX_APPROVAL": "${ZAPSIGN_SANDBOX_APPROVAL:-}"
       }
     },
     "zapsign-prod": {
@@ -33,7 +34,8 @@
         "prod"
       ],
       "env": {
-        "ZAPSIGN_PROD_TOKEN": "${ZAPSIGN_PROD_TOKEN:-}"
+        "ZAPSIGN_PROD_TOKEN": "${ZAPSIGN_PROD_TOKEN:-}",
+        "ZAPSIGN_PROD_APPROVAL": "${ZAPSIGN_PROD_APPROVAL:-}"
       }
     }
   }

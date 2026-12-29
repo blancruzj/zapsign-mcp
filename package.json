@@ -17,7 +17,7 @@
   "bin": {
     "zapsign-mcp": "bin/zapsign-mcp.js"
   },
-  "files": ["bin/", "lib/", "examples/"],
+  "files": ["bin/", "lib/", "skills/", "examples/"],
   "engines": {
     "node": ">=22"
   },
