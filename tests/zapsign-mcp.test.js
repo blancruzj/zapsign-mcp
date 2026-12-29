@@ -1642,7 +1642,6 @@ test('an answer to a request this server never sent is dropped without a reply',
 });
 
 test('the real command sends the form on its own output and acts on the answer read from its input', async () => {
-  const { spawn } = require('node:child_process');
   const root = temp('zs-real-');
   const child = spawn(process.execPath, [SERVER, 'sandbox'], {
     env: { ...withoutKeys, XDG_STATE_HOME: root, ZAPSIGN_SANDBOX_TOKEN: 'k-not-a-real-token' }, stdio: ['pipe', 'pipe', 'ignore'],
@@ -3416,7 +3415,7 @@ test('when the server is told to stop, downloads stop and leave nothing half way
 
 // The real command, with a stand-in for the network put in before it starts.
 for (const [how, end] of [['is sent SIGTERM', (child) => child.kill('SIGTERM')], ['loses its client', (child) => child.stdin.end()]]) {
-  test(`the real command, when it ${how}, deletes the file on its way, and the next one says the download failed`, async () => {
+  test(`the real command, when it ${how}, deletes the file on its way, and the next one says the download failed`, { timeout: 30 * 1000 }, async (t) => {
     const folder = temp('zs-pdf-');
     const state = temp('zs-state-');
     const preload = path.join(temp('zs-preload-'), 'fetch.js');
@@ -3426,9 +3425,14 @@ for (const [how, end] of [['is sent SIGTERM', (child) => child.kill('SIGTERM')],
         const alive = setInterval(() => {}, 1000);
         return new Response(new ReadableStream({ start(c) { c.enqueue(Buffer.from('%PDF-1.7')); signal.addEventListener('abort', () => { clearInterval(alive); c.error(signal.reason); }); } }), { status: 200 });
       };`);
-    const start = () => require('node:child_process').spawn(process.execPath, ['--require', preload, SERVER, 'sandbox'], {
-      env: { ...withoutKeys, ZAPSIGN_SANDBOX_TOKEN: 'k-123456789', ZAPSIGN_SANDBOX_APPROVAL: 'none', XDG_STATE_HOME: state }, stdio: ['pipe', 'pipe', 'inherit'],
-    });
+    const start = () => {
+      const child = spawn(process.execPath, ['--require', preload, SERVER, 'sandbox'], {
+        env: { ...withoutKeys, ZAPSIGN_SANDBOX_TOKEN: 'k-123456789', ZAPSIGN_SANDBOX_APPROVAL: 'none', XDG_STATE_HOME: state }, stdio: ['pipe', 'pipe', 'inherit'],
+      });
+      // One left alive by a test that fails would keep the tests from ending.
+      t.after(() => child.kill('SIGKILL'));
+      return child;
+    };
     const ask = (child, method, params) => new Promise((resolve) => {
       child.stdout.once('data', (data) => resolve(JSON.parse(data)));
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { ...params, _meta: modernMeta(FOLLOWS) } })}\n`);
