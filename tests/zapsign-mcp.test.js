@@ -3438,6 +3438,8 @@ test('a download that another session is at is still going: nothing of it is del
   assert.equal((await taskCall(build(), 'tasks/get', taskId)).result.status, 'cancelled');
   assert.equal((await taskCall(next, 'tasks/get', taskId)).result.status, 'cancelled');
   // A number that a process has now, in a note older than the last start of the computer, is of another one.
+  // A sandbox may not let that start be known, so here it is made up.
+  t.mock.method(os, 'uptime', () => 60 * 60);
   fs.writeFileSync(at, JSON.stringify({ ...note, owner: { pid: other.pid, at: 1 } }));
   assert.equal((await taskCall(build(), 'tasks/get', taskId)).result.status, 'failed');
   fs.writeFileSync(at, JSON.stringify({ ...note, owner: { ...note.owner, pid: other.pid } }));
