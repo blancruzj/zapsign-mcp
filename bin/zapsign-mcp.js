@@ -846,7 +846,10 @@ function createServer({
     try {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       fs.chmodSync(dir, 0o700);
-      fs.appendFileSync(registry, `${JSON.stringify({ time: now().toISOString(), ...line })}\n`, { mode: 0o600 });
+      // A last line cut short, as a full disk leaves it, would take this one with it.
+      const kept = fs.existsSync(registry) ? fs.readFileSync(registry) : Buffer.alloc(0);
+      const start = kept.length > 0 && kept.at(-1) !== 10 ? '\n' : '';
+      fs.appendFileSync(registry, `${start}${JSON.stringify({ time: now().toISOString(), ...line })}\n`, { mode: 0o600 });
       return null;
     } catch (error) {
       return error.code || error.name;
@@ -874,14 +877,17 @@ function createServer({
       if (error.code !== 'ENOENT') return failure(`The user's webhook registry could not be read (${error.code || error.name}).`);
     }
     const rows = new Map();
+    let unread = 0;
     for (const line of text.split('\n')) {
+      if (line.trim() === '') continue;
       let kept;
       try {
         kept = JSON.parse(line);
-      } catch {
+      } catch { /* counted below */ }
+      if (!isObject(kept) || kept.id === undefined) {
+        unread += 1;
         continue;
       }
-      if (!isObject(kept) || kept.id === undefined) continue;
       const id = String(kept.id);
       if (kept.deleted === true) {
         if (rows.has(id)) rows.get(id).deleted_at = kept.time;
@@ -895,8 +901,14 @@ function createServer({
       rows.set(id, { id: kept.id, type: kept.type ?? null, url, created_at: kept.time });
     }
     const only = 'These are only the webhooks created with this server on this computer. ZapSign has no request that lists webhooks: the others, and whether ZapSign still calls these, are seen in its panel.';
-    if (rows.size === 0) return { content: [{ type: 'text', text: `No webhook has been created with this server in ${environment}, on this computer. ZapSign has no request that lists webhooks: any other is seen in its panel.` }] };
-    return { content: [{ type: 'text', text: `${JSON.stringify([...rows.values()], null, 2)}\n\n${only}` }] };
+    const missing = unread > 0
+      ? `\n\n${count(unread, 'line')} of the user's webhook registry could not be read: ${unread === 1 ? 'it' : 'each'} may be a webhook that is not listed here, or the mark that one was deleted.`
+      : '';
+    if (rows.size === 0) {
+      const none = unread > 0 ? `No webhook could be read in the user's webhook registry of ${environment}, on this computer.` : `No webhook has been created with this server in ${environment}, on this computer.`;
+      return { content: [{ type: 'text', text: `${none} ZapSign has no request that lists webhooks: any other is seen in its panel.${missing}` }] };
+    }
+    return { content: [{ type: 'text', text: `${JSON.stringify([...rows.values()], null, 2)}\n\n${only}${missing}` }] };
   }
 
   async function callTool(params, requestId, who = session) {

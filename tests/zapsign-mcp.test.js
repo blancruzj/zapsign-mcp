@@ -523,13 +523,33 @@ test('list_created_webhooks lists what the registry holds, without the query of 
   assert.ok(!r.result.content[0].text.includes(root));
 });
 
-test('list_created_webhooks says so when none was created, and skips a line it cannot read', async () => {
+test('list_created_webhooks says so when none was created, and how many lines it cannot read', async () => {
   const root = temp('zs-');
   assert.match((await tool(quiet({ logRoot: root }), 'list_created_webhooks', {})).result.content[0].text, /^No webhook has been created/);
   fs.mkdirSync(path.join(root, 'sandbox'));
   fs.writeFileSync(path.join(root, 'sandbox', 'webhooks.jsonl'), '{"time":"2026-10-01T00:00:00Z","id":7,"url":"not a link"}\n{"id"\n[]\n{"time":"2026-10-02T00:00:00Z","id":"9","deleted":true}\n');
-  const [json] = (await tool(quiet({ logRoot: root }), 'list_created_webhooks', {})).result.content[0].text.split('\n\n');
+  const [json, , unread] = (await tool(quiet({ logRoot: root }), 'list_created_webhooks', {})).result.content[0].text.split('\n\n');
   assert.deepEqual(JSON.parse(json), [{ id: 7, type: null, url: null, created_at: '2026-10-01T00:00:00Z' }]);
+  assert.equal(unread, "2 lines of the user's webhook registry could not be read: each may be a webhook that is not listed here, or the mark that one was deleted.");
+  fs.writeFileSync(path.join(root, 'sandbox', 'webhooks.jsonl'), '{"id"');
+  const text = (await tool(quiet({ logRoot: root }), 'list_created_webhooks', {})).result.content[0].text;
+  assert.doesNotMatch(text, /No webhook has been created/);
+  assert.match(text, /^No webhook could be read .*\n\n1 line of the user's webhook registry could not be read: it may be/);
+});
+
+test('a last line of the registry that was cut short does not take the next webhook with it', async () => {
+  const root = temp('zs-');
+  const registry = path.join(root, 'sandbox', 'webhooks.jsonl');
+  fs.mkdirSync(path.join(root, 'sandbox'));
+  fs.writeFileSync(registry, '{"time":"2026-10-01T00:00:00Z","id":7,"url":"https://hooks.example/zs","type":"doc_signed"}\n{"time":"2026-10-0');
+  const server = await claude({ logRoot: root, readKey: () => 'k', fetch: reply(200, { id: 8, url: 'https://hooks.example/zs', type: 'doc_refused' }) });
+  await tool(server, 'create_webhook', { body: { url: 'https://hooks.example/zs', type: 'doc_refused' } });
+  const text = (await tool(server, 'list_created_webhooks', {})).result.content[0].text;
+  assert.deepEqual(JSON.parse(text.split('\n\n')[0]).map((row) => row.id), [7, 8]);
+  assert.match(text, /1 line of the user's webhook registry could not be read/);
+  // A whole one is not left an empty line after it.
+  await tool(server, 'create_webhook', { body: { url: 'https://hooks.example/zs', type: 'doc_refused' } });
+  assert.doesNotMatch(fs.readFileSync(registry, 'utf8'), /\n\n/);
 });
 
 test('a webhook that ZapSign did not delete is not marked, and one whose mark could not be kept is said', async () => {
