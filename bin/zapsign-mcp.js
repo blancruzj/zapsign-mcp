@@ -581,11 +581,11 @@ function callIn(args, file, target, found) {
   return {
     ...(target ? { called: target.called, about: found.name ?? `${target.token} (name not read)`, id: target.token } : {}),
     parts: [
-      ...(target && found.status !== '' ? [{ name: 'its status', at: ['found', 'status'], text: found.status ?? 'not read', same: found.status ?? '' }] : []),
+      ...(target && found.status !== '' ? [{ name: 'its status', at: ['found', 'status'], read: true, text: found.status ?? 'not read', same: found.status ?? '' }] : []),
       ...parts,
       ...(file ? [
-        { name: 'file_path', at: ['file_path'], text: `${quoted(path.basename(givenPath), 60)} (${FILE_KINDS[file.kind].called}, ${bytes(file.data.length)})`, same: `${givenPath} ${file.digest}` },
-        { name: 'in the folder', at: ['file_path', 'folder'], text: JSON.stringify(plain(path.dirname(givenPath))), brief: ends(path.dirname(givenPath), 15, 34), same: path.dirname(givenPath) },
+        { name: 'file_path', at: ['file_path'], text: `${JSON.stringify(plain(path.basename(givenPath)))} (${FILE_KINDS[file.kind].called}, ${bytes(file.data.length)})`, same: `${givenPath} ${file.digest}` },
+        { name: 'in the folder', at: ['file_path', 'folder'], text: JSON.stringify(plain(path.dirname(givenPath))), same: path.dirname(givenPath) },
       ] : []),
     ],
   };

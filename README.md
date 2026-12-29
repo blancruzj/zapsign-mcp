@@ -297,11 +297,15 @@ Document: "NDA Ana"; "NDA Luis"; "Services 2026"; "Lease 14"
 In all: its status signed, send_webhook true, resign_doc false
 ```
 
-Nothing in it is folded away or counted as "more": when the calls do not fit, nothing is asked and the agent is
-told how many do. Your approval is for that very list, once. The calls go one by one, in order, each with the
-copy it keeps and its own line in the log, and stop at the first that fails; the agent is told which were done,
-which failed (or may have arrived without an answer) and which were not sent. It does not take `sign_in_batch` or
-`download_documents`, which already take many.
+Nothing in it is folded away or counted as "more". Every value that is sent shows whole, in two lines when it
+takes them, and only a secret is not shown. How each thing stands (its status) was read and is not sent: without
+room for it, it is what goes first. When the calls do not fit, nothing is asked and the agent is told how many
+do. Two fields that would read the same are refused, since you could not tell which one is sent.
+
+Your approval is for that very list, once. The calls go one by one, in order, each with the copy it keeps and its
+own line in the log, and stop at the first that fails; the agent is told which were done, which failed (or may
+have arrived without an answer) and which were not sent. It does not take `sign_in_batch` or `download_documents`,
+which already take many.
 
 **The PDFs of your documents.** `download_documents` takes 1 to 25 document tokens and the absolute path of a folder
 that already exists, and brings the signed PDFs (or the `original` ones), with the extra documents of each

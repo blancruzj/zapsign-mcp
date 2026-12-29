@@ -2502,7 +2502,7 @@ test('its form names what each call acts on and says what the write does, whole 
     'Send 2 × create_document_from_template to ZapSign sandbox?',
     'signer_name, data {{NAME}}: "Ana López", "Ana López"; "Luis Gómez",',
     '"Luis Gómez"',
-    'In all: Template "NDA 0", its status pending, data {{DATE}}',
+    'In all: Template "NDA 0", data {{DATE}} "January 5, 2027"',
   ].join('\n'));
   assert.equal(await form(again('create_document', ['Ana', 'Luis'].map((name) => ({ body: { name: `Lease ${name}`, url_pdf: 'https://example.com/lease.pdf', signers: [{ name, email: `${name.toLowerCase()}@example.com` }] } })))), [
     'Send 2 × create_document to ZapSign sandbox?',
@@ -2513,6 +2513,48 @@ test('its form names what each call acts on and says what the write does, whole 
   assert.match(await form(again('add_timestamp_keeping_signature', [1, 2].map((n) => ({ body: { url: `https://example.com/${n}.pdf` } })))), /^Send 2 × add_timestamp_keeping_signature to ZapSign sandbox\? Billed\.\n/);
   assert.match(await form(again('resend_notifications', docs(2))), /^Send 2 × resend_notifications to ZapSign sandbox\? Messages people\.\n/);
   assert.match(await form(again('reject_document', docs(2).map((body) => ({ body: { ...body, notify_signer: true } })))), /DESTRUCTIVE\. Messages people\.\nDocument: "NDA 0"; "NDA 1"\nIn all: its status pending, notify_signer true$/);
+});
+
+// The message of a form without its last sentence, and as one text whatever row each part is in: a
+// value that is longer than a row goes on in the next.
+const formOfRepeat = async (args, over = {}) => confirmOf(await modernTool(modernServer({ fetch: repeatFetch([]), ...over }).server, 'repeat_write', args)).params.message.split('\n\n')[0];
+const inFour = (message) => { const rows = message.split('\n'); assert.ok(rows.length <= 4 && rows.every((row) => [...row].length <= 74), message); return message; };
+
+test('a value that all the calls send is shown whole, in two rows when it takes them', async () => {
+  const reason = 'The customer asked for another version of the contract, with the new address of the branch in Mérida.';
+  const rejected = inFour(await formOfRepeat(again('reject_document', docs(4).map((body) => ({ body: { ...body, rejected_reason: reason } })))));
+  assert.ok(rejected.replace(/\n/g, ' ').includes(`rejected_reason "${reason}"`), rejected);
+  // An address has no spaces to go on at.
+  const url = `https://hooks.example.com/zapsign/production/${'branch-of-the-south-east/'.repeat(2)}events?source=zapsign`;
+  assert.ok(url.length > 74);
+  const hooks = inFour(await formOfRepeat(again('create_webhook', HOOKS.map(({ body }) => ({ body: { ...body, url } })))));
+  assert.ok(hooks.replace(/\n/g, '').includes(`url "${url}"`), hooks);
+  // Neither one that each call has for itself.
+  const own = ['doc_signed', 'doc_refused'].map((type) => ({ body: { type, url: `https://hooks.example.com/${'folder/'.repeat(6)}${type}` } }));
+  const apart = inFour(await formOfRepeat(again('create_webhook', own)));
+  for (const { body } of own) assert.ok(apart.replace(/\n/g, '').includes(`"${body.url}"`), apart);
+});
+
+test('what is only read is left out of the form before anything that is sent', async () => {
+  const reason = 'It was replaced by the version of January, which has the new address of the branch and one more annex.';
+  const message = inFour(await formOfRepeat(again('reject_document', docs(7).map((body) => ({ body: { ...body, rejected_reason: reason } })))));
+  assert.ok(message.replace(/\n/g, ' ').includes(`rejected_reason "${reason}"`), message);
+  assert.doesNotMatch(message, /its status/);
+  for (const { doc_token } of docs(7)) assert.ok(message.includes(`"NDA ${Number(doc_token.slice(-3))}"`), message);
+  assert.match(await formOfRepeat(again('reject_document', docs(3).map((body) => ({ body: { ...body, rejected_reason: 'Replaced' } })))), /its status pending/);
+});
+
+test('when a value does not fit whole beside so many calls, fewer calls fit; none is ever cut', async () => {
+  const { server, out } = modernServer({ fetch: repeatFetch([], refuse) });
+  const reason = 'The signer is another person. '.repeat(3).trim();
+  const calls = docs(20).map((body) => ({ body: { ...body, rejected_reason: reason } }));
+  const r = await modernTool(server, 'repeat_write', again('reject_document', calls));
+  const fits = Number(said(r).match(/only the first (\d+) fit/)[1]);
+  assert.ok(fits > 1 && fits < 20, String(fits));
+  assert.ok(inFour(await formOfRepeat(again('reject_document', calls.slice(0, fits)))).replace(/\n/g, ' ').includes(reason));
+  const long = await modernTool(server, 'repeat_write', again('create_document', ['Ana', 'Luis'].map((name) => ({ body: { name, markdown_text: 'word '.repeat(80) } }))));
+  assert.match(said(long), /send them one at a time with create_document/);
+  assert.deepEqual(out, []);
 });
 
 test('two documents with the same name are told apart, and one whose name cannot be read shows its whole token', async () => {
@@ -2646,15 +2688,12 @@ test('a file of the list that changes after the form is not sent, nor are the ot
   assert.deepEqual(changes(asked), []);
 });
 
-test('the folder of all its files is shown by its two ends when it is long', async () => {
-  const { server } = modernServer();
-  const folder = path.join(fs.realpathSync(temp('zs-file-')), 'a folder with quite a long name', 'and another one inside it', 'signed contracts');
+test('the folder of all its files is shown whole, in two rows when it is long', async () => {
+  const folder = path.join(fs.realpathSync(temp('zs-file-')), 'a folder with quite a long name', 'and another one', 'signed contracts');
   fs.mkdirSync(folder, { recursive: true });
   const files = ['ana.pdf', 'beto.pdf'].map((name) => { const file = path.join(folder, name); fs.writeFileSync(file, PDF); return file; });
-  const { message } = confirmOf(await modernTool(server, 'repeat_write', again('create_document', files.map((file_path, i) => ({ file_path, body: { name: `NDA ${i}` } }))))).params;
-  const line = message.split('\n').find((one) => one.startsWith('In all: '));
-  assert.equal(line, `In all: in the folder "${folder.slice(0, 15)}…${folder.slice(-34)}"`);
-  assert.equal([...line].length, 74);
+  const message = inFour(await formOfRepeat(again('create_document', files.map((file_path) => ({ file_path, body: { lang: 'es' } })))));
+  assert.ok(message.replace(/\n/g, ' ').includes(`in the folder "${folder}"`), message);
 });
 
 test('declined or closed, none of its calls is sent', async () => {
