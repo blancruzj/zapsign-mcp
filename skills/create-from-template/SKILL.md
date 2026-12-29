@@ -41,6 +41,6 @@ Leave nothing required empty. If the signer should fill in the rest, set `signer
 ## 4. Many at once
 
 - Create the first one alone, read it back with `get_document`, and have the user look at it in ZapSign. Go on only when they say it is right.
-- Then one call per person. Put something that identifies the row in `external_id`, so that a run that stops half way can go on: `list_documents` with that `external_id` says whether it exists already.
+- Then the rest with `repeat_write`: one call per person, and the user approves the list in one form. It shows every call whole, so it takes fewer when each one brings many variables of its own: when it says how many fit, send them in lots of that many. Put something that identifies the row in `external_id`, so that a run that stops half way can go on: `list_documents` with that `external_id` says whether it exists already.
 - If a call gets no answer, look for its `external_id` before you send it again.
 - End with a table: person, document token, created or not, and why not.

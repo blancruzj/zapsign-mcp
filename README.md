@@ -264,6 +264,7 @@ Writes (in both environments, and each call asks first unless you [chose otherwi
 | `create_background_check` | `POST /api/v1/checks/` |
 | `create_partner_account` | `POST /api/v1/partner/company/` |
 | `update_partner_payment_status` | `POST /api/v1/partner/update-payment-status/` |
+| `repeat_write` | The request of one of the writes above, once for each call of a list you approve in one form |
 
 A write takes the request's JSON as `body` and sends it to ZapSign as it is, so every option in
 [ZapSign's documentation](https://docs.zapsign.com.br) is available. That includes a document written in
@@ -274,6 +275,22 @@ description tells the agent about them.
 an absolute `file_path` (PDF or DOCX; a template only DOCX; `add_extra_document` only PDF), up to 10 MB, in place
 of the document in the body. The server checks that the file is what its name says, shows you its name, size and
 folder in the form, and sends the very file you approved: if it changes in between, nothing goes.
+
+**Several calls of the same write** need one approval instead of one each: `repeat_write` takes the name of a write
+and 2 to 20 calls of it. Every call is checked before you are asked, and one that is wrong stops them all. The
+form shows, in its four lines, how many there are, in which account, whether they delete, cost or message
+someone, what each one changes, and once what they have in common:
+
+```
+Send 4 × reprocess_document to ZapSign PRODUCTION?
+Document: "NDA Ana"; "NDA Luis"; "Services 2026"; "Lease 14"
+In all: its status signed, send_webhook true, resign_doc false
+```
+
+Nothing in it is folded away or counted as "more": when the calls do not fit, nothing is asked and the agent is
+told how many do. Your approval is for that very list, once. The calls go one by one, in order, each with the
+copy it keeps and its own line in the log, and stop at the first that fails; the agent is told which were done,
+which failed (or may have arrived without an answer) and which were not sent. It does not take `sign_in_batch`.
 
 **A background check** takes minutes. A client that follows MCP tasks (Claude Code 2.1.304 or newer) gets a task
 that ends with the result of `get_background_check`; it can be closed or restarted meanwhile, since the work is
@@ -355,7 +372,8 @@ on the client:
   Declining, closing the form, leaving it unanswered for 10 minutes or cancelling the call sends nothing. The
   form comes from the server, so allowing the tool in the client ("Always allow", an allowlist) does not skip it.
 - **A Claude Code too old to show forms** asks with its own prompt, because the write carries the
-  `anthropic/requiresUserInteraction` mark.
+  `anthropic/requiresUserInteraction` mark. It is not offered `repeat_write` for writes that ask, since only the
+  server's form shows a list whole.
 - **Any other client** is offered the reads, and only the writes you chose not to be asked for.
 
 **MCP 2026-07-28.** A client that speaks the stateless revision of MCP sends

@@ -47,6 +47,8 @@ Propose the actions as one list and let the user choose. Then:
 
 ZapSign makes you wait between reminders. A 429 says how long is left: tell the user and do not try again in a loop. An answer with `failed_signers` names who could not be reminded and why.
 
+The same action on several documents goes in one `repeat_write`, so that the user approves the list once. It stops at the first that fails: read which were done before you send the rest.
+
 Do not remind people in production just because a document is old. The user decides.
 
 ## 4. When an identity check failed

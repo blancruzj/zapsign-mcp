@@ -206,8 +206,10 @@ for (const [name, args, expected] of READS) {
 const LOCAL = {
   get_documents_status: { reads: true },
   list_created_webhooks: { reads: true },
+  repeat_write: { reads: false },
 };
 const LOCAL_READS = Object.keys(LOCAL).filter((name) => LOCAL[name].reads);
+const LOCAL_WRITES = Object.keys(LOCAL).filter((name) => !LOCAL[name].reads);
 const FREE = [...READS.map(([name]) => name), ...LOCAL_READS].sort();
 // How many tools a client that can approve every call is offered.
 const EVERY = require(SERVER).TOOLS.length + Object.keys(LOCAL).length;
@@ -1734,10 +1736,10 @@ test('a modern list needs no initialize, says it is complete, how long to keep i
 
 test('a modern list offers what the client can approve, in the order the legacy list has', async () => {
   const names = async (meta) => (await modernCall(quiet(), 'tools/list', {}, meta)).result.tools.map((row) => row.name);
-  const legacy = (await call(await claude(), 'tools/list')).result.tools.map((row) => row.name);
+  const legacy = (await call((await formClient()).server, 'tools/list')).result.tools.map((row) => row.name);
   assert.deepEqual(await names({}), legacy);
   assert.deepEqual(await names({ capabilities: { elicitation: {} } }), legacy);
-  assert.deepEqual(await names({ capabilities: {}, name: 'claude-code' }), legacy);
+  assert.deepEqual(await names({ capabilities: {}, name: 'claude-code' }), legacy.filter((name) => !LOCAL_WRITES.includes(name)));
   assert.deepEqual(await names({ capabilities: {} }), FREE.filter((name) => legacy.includes(name)).sort((a, b) => legacy.indexOf(a) - legacy.indexOf(b)));
   assert.deepEqual(await names({ capabilities: { elicitation: { url: {} } } }), await names({ capabilities: {} }));
   assert.deepEqual(await names({ capabilities: { elicitation: {} }, name: null }), legacy);
@@ -2112,7 +2114,8 @@ for (const [level, asking] of [['all', WRITE_NAMES], ['destructive', DESTRUCTIVE
     // Claude Code without forms carries the mark exactly where the user must approve.
     const old = (await modernCall(modernServer({ level }).server, 'tools/list', {}, { ...CLAUDE, capabilities: {} })).result.tools;
     assert.deepEqual(old.filter((row) => row._meta).map((row) => row.name).sort(), asking);
-    for (const row of old) {
+    // What the local writes say of it has its own test, further down.
+    for (const row of old.filter(({ name }) => !LOCAL_WRITES.includes(name))) {
       assert.equal(/Runs only after the user approves the call\.$/.test(row.description), asking.includes(row.name), row.name);
       assert.equal(/Runs at once: this server was set up not to ask for it\.$/.test(row.description), WRITE_NAMES.includes(row.name) && !asking.includes(row.name), row.name);
     }
@@ -2145,7 +2148,7 @@ test('the level is read from the variable of its own environment, and anything e
 
 test('the real command reads the level when it starts, and says on stderr when it does not know it', () => {
   const list = `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: { _meta: modernMeta({ capabilities: {}, name: 'other' }) } })}\n`;
-  for (const [environment, value, writes, said] of [['prod', 'none', WRITE_NAMES.length, /^$/], ['prod', 'nothing', 0, /ZAPSIGN_PROD_APPROVAL is "nothing", not one of all, destructive, none; every write will ask first/], ['sandbox', 'none', 0, /^$/]]) {
+  for (const [environment, value, writes, said] of [['prod', 'none', WRITE_NAMES.length + LOCAL_WRITES.length, /^$/], ['prod', 'nothing', 0, /ZAPSIGN_PROD_APPROVAL is "nothing", not one of all, destructive, none; every write will ask first/], ['sandbox', 'none', 0, /^$/]]) {
     const run = spawnSync(process.execPath, [SERVER, environment], { input: list, encoding: 'utf8', env: { ...withoutKeys, ZAPSIGN_PROD_APPROVAL: value } });
     assert.equal(JSON.parse(run.stdout).result.tools.length, FREE.length + writes, `${environment} ${value}`);
     assert.match(run.stderr, said);
@@ -2399,4 +2402,288 @@ test('the form says a secret is there without showing it', async () => {
   const partner = await formOf('update_partner_payment_status', { body: { client_api_token: 's3cret', payment_status: 'paid', more: { password: 's3cret' } } });
   assert.match(partner, /client_api_token \(not shown\), payment_status "paid", more \{"password":"\(not shown\)"\}/);
   assert.doesNotMatch(hook + partner, /s3cret/);
+});
+
+// repeat_write: one approval for several calls of the same write.
+const HOOKS = ['doc_created', 'doc_signed', 'doc_refused'].map((type) => ({ body: { url: 'https://hooks.example.com/zapsign', type } }));
+const again = (tool, calls) => ({ tool, calls });
+const docs = (n) => many(n).map((doc_token) => ({ doc_token }));
+// A ZapSign with a name for each document, that answers a write with what `write` says for its place.
+const repeatFetch = (seen, write = () => reply(200, { ok: true })()) => async (url, init) => {
+  seen.push(`${init.method} ${url.replace('https://sandbox.api.zapsign.com.br', '')}`);
+  if (init.method === 'GET') {
+    const place = Number(url.match(/doc-token-(\d+)/)?.[1] ?? 0);
+    return reply(200, { token: `doc-token-${place}`, name: `NDA ${place}`, status: 'pending', signers: [] })();
+  }
+  return write(seen.filter((line) => !line.startsWith('GET ')).length, init);
+};
+const accept = { action: 'accept', content: { confirm: true } };
+// Approves a call of a modern client and gives its last answer.
+const approved = async (server, name, args, meta = {}) => {
+  const first = await modernTool(server, name, args, {}, meta);
+  if (first.result.resultType !== 'input_required') return first;
+  return modernTool(server, name, args, { inputResponses: approve, requestState: first.result.requestState }, meta, 2);
+};
+const said = (r) => r.result.content[0].text;
+
+test('repeat_write asks once for all its calls, sends them in order, and keeps a line for each', async () => {
+  const seen = [];
+  const bodies = [];
+  const logRoot = temp('zs-');
+  let id = 40;
+  const { server, out } = await formClient({ logRoot, fetch: repeatFetch(seen, (n, init) => { bodies.push(JSON.parse(init.body)); id += 1; return reply(200, { id, ...JSON.parse(init.body) })(); }) });
+  const pending = tool(server, 'repeat_write', again('create_webhook', HOOKS));
+  await settle();
+  assert.deepEqual(seen, [], 'something left before the user answered');
+  assert.equal(forms(out)[0].params.message.split('\n\n')[0], [
+    'Send 3 × create_webhook to ZapSign sandbox?',
+    'type: "doc_created"; "doc_signed"; "doc_refused"',
+    'In all: url "https://hooks.example.com/zapsign"',
+  ].join('\n'));
+  await answer(server, forms(out)[0], accept);
+  const r = await pending;
+  assert.equal(forms(out).length, 1);
+  assert.equal(r.result.isError, undefined);
+  assert.deepEqual(bodies, HOOKS.map(({ body }) => body));
+  assert.match(said(r), /^All 3 calls of create_webhook were done\./);
+  const kept = lines(logRoot).filter((line) => line.tool);
+  assert.deepEqual(kept.map((line) => [line.tool, line.arguments, line.repeat]), HOOKS.map((args, i) => ['create_webhook', args, { call: i + 1, of: 3 }]));
+  for (const line of kept) assert.ok(said(r).includes(line.id), 'the answer names the entry of each call');
+  assert.equal(JSON.parse(said(await tool(server, 'list_created_webhooks', {})).split('\n\n')[0]).length, 3);
+});
+
+test('its form names what each call acts on and says what the write does, whole in four lines', async () => {
+  const form = async (args, over = {}) => {
+    const { server } = modernServer({ fetch: repeatFetch([]), ...over });
+    return confirmOf(await modernTool(server, 'repeat_write', args)).params.message.split('\n\n')[0];
+  };
+  assert.equal(await form(again('delete_document', docs(4)), { environment: 'prod', fetch: async (url) => reply(200, { name: `NDA ${url.at(-2)}`, status: 'pending' })() }), [
+    'Send 4 × delete_document to ZapSign PRODUCTION? DESTRUCTIVE.',
+    'Document: "NDA 0"; "NDA 1"; "NDA 2"; "NDA 3"',
+    'In all: its status pending',
+  ].join('\n'));
+  assert.equal(await form(again('reprocess_document', docs(2).map((args) => ({ ...args, body: { send_webhook: true, resign_doc: false } })))), [
+    'Send 2 × reprocess_document to ZapSign sandbox?',
+    'Document: "NDA 0"; "NDA 1"',
+    'In all: its status pending, send_webhook true, resign_doc false',
+  ].join('\n'));
+  assert.equal(await form(again('add_signer', ['Ana', 'Beto'].map((name) => ({ doc_token: many(1)[0], body: { name, email: `${name.toLowerCase()}@example.com`, send_automatic_email: true } })))), [
+    'Send 2 × add_signer to ZapSign sandbox? Messages people.',
+    'name, email: "Ana", "ana@example.com"; "Beto", "beto@example.com"',
+    'In all: Document "NDA 0", its status pending, send_automatic_email true',
+  ].join('\n'));
+  // What a template is filled with, variable by variable, and the people who sign, as people.
+  assert.equal(await form(again('create_document_from_template', ['Ana López', 'Luis Gómez'].map((name) => ({ body: { template_id: many(1)[0], signer_name: name, data: [{ de: '{{NAME}}', para: name }, { de: '{{DATE}}', para: 'January 5, 2027' }] } })))), [
+    'Send 2 × create_document_from_template to ZapSign sandbox?',
+    'signer_name, data {{NAME}}: "Ana López", "Ana López"; "Luis Gómez",',
+    '"Luis Gómez"',
+    'In all: Template "NDA 0", its status pending, data {{DATE}}',
+  ].join('\n'));
+  assert.equal(await form(again('create_document', ['Ana', 'Luis'].map((name) => ({ body: { name: `Lease ${name}`, url_pdf: 'https://example.com/lease.pdf', signers: [{ name, email: `${name.toLowerCase()}@example.com` }] } })))), [
+    'Send 2 × create_document to ZapSign sandbox?',
+    'name, signers: "Lease Ana", "Ana" <ana@example.com>; "Lease Luis",',
+    '"Luis" <luis@example.com>',
+    'In all: url_pdf "https://example.com/lease.pdf"',
+  ].join('\n'));
+  assert.match(await form(again('add_timestamp_keeping_signature', [1, 2].map((n) => ({ body: { url: `https://example.com/${n}.pdf` } })))), /^Send 2 × add_timestamp_keeping_signature to ZapSign sandbox\? Billed\.\n/);
+  assert.match(await form(again('resend_notifications', docs(2))), /^Send 2 × resend_notifications to ZapSign sandbox\? Messages people\.\n/);
+  assert.match(await form(again('reject_document', docs(2).map((body) => ({ body: { ...body, notify_signer: true } })))), /DESTRUCTIVE\. Messages people\.\nDocument: "NDA 0"; "NDA 1"\nIn all: its status pending, notify_signer true$/);
+});
+
+test('two documents with the same name are told apart, and one whose name cannot be read shows its whole token', async () => {
+  const names = { '000': 'NDA', '001': 'NDA' };
+  const { server } = modernServer({ fetch: async (url) => { const name = names[url.match(/token-(\d+)/)[1]]; return name ? reply(200, { name, status: 'pending' })() : reply(503, {})(); } });
+  const { message } = confirmOf(await modernTool(server, 'repeat_write', again('delete_document', docs(3)))).params;
+  assert.match(message, /\nDocument, its status: "NDA" …en-000, pending; "NDA" …en-001, pending;\s+doc-token-002 \(name not read\), not read\n/);
+});
+
+test('a secret is not shown, and the form says when it is not the same in all', async () => {
+  const { server } = modernServer();
+  const calls = [1, 2].map((id) => ({ body: { id, headers: [{ name: 'X-Key', value: `hush-${id}` }] } }));
+  const { message } = confirmOf(await modernTool(server, 'repeat_write', again('create_webhook_header', calls))).params;
+  assert.match(message, /\nid: 1; 2\nIn all: headers \(not shown, not the same in all\)\n/);
+  assert.doesNotMatch(message, /hush/);
+});
+
+test('calls that do not fit whole in the form are not asked for: the answer says how many do', async () => {
+  const seen = [];
+  const { server, out } = modernServer({ fetch: repeatFetch(seen, refuse) });
+  const long = docs(20).map((args, i) => ({ ...args, body: { name: `Service agreement, version ${i}` } }));
+  const r = await modernTool(server, 'repeat_write', again('update_document', long));
+  assert.equal(r.result.isError, true);
+  const [, fits] = said(r).match(/only the first (\d+) fit.*Nothing was sent/s);
+  assert.ok(Number(fits) > 1 && Number(fits) < 20, fits);
+  assert.deepEqual([changes(seen), out], [[], []]);
+  const { message } = confirmOf(await modernTool(server, 'repeat_write', again('update_document', long.slice(0, Number(fits))))).params;
+  const shownLines = message.split('\n\n')[0].split('\n');
+  assert.ok(shownLines.length <= 4 && shownLines.every((line) => [...line].length <= 74), message);
+  for (const { body } of long.slice(0, Number(fits))) assert.ok(message.replace(/\n/g, ' ').includes(`"${body.name}"`), body.name);
+  assert.doesNotMatch(message, /more/);
+  // One whose own text is longer than a line is never shown in part.
+  const texts = [1, 2].map((n) => ({ body: { name: 'NDA', markdown_text: `${'word '.repeat(40)}${n}` } }));
+  assert.match(said(await modernTool(server, 'repeat_write', again('create_document', texts))), /send them one at a time with create_document/);
+});
+
+test('every call is checked before the user is asked: one wrong and none is sent', async () => {
+  const { server, asked, out } = modernServer();
+  const refused = async (args, why) => {
+    const r = await modernTool(server, 'repeat_write', args);
+    assert.equal(r.result.isError, true, String(why));
+    assert.match(said(r), why);
+  };
+  await refused(again('delete_document', [{ doc_token: many(1)[0] }, { doc_token: 'a/b' }, { doc: 'x' }]), /call 2: 'doc_token' is not a token.*call 3: 'doc' is not an argument of delete_document.*[Nn]othing was sent/s);
+  await refused(again('delete_document', [...docs(2), ...docs(1)]), /calls 1 and 3 are the same/);
+  await refused(again('delete_document', docs(1)), /'calls' must hold 2 to 20 items/);
+  await refused(again('delete_document', docs(21)), /'calls' must hold 2 to 20 items/);
+  await refused(again('get_document', docs(2)), /get_document only reads/);
+  await refused(again('get_documents_status', docs(2)), /get_documents_status only reads/);
+  await refused(again('no_such_tool', docs(2)), /no tool 'no_such_tool'/);
+  for (const name of ['repeat_write', 'sign_in_batch']) await refused(again(name, docs(2)), new RegExp(`${name} cannot be repeated`));
+  await refused(again('create_document', [{ file_path: '/no/such.pdf', body: { name: 'A' } }, { body: { name: 'B' } }]), /call 1: there is no such file/);
+  assert.deepEqual([asked, out], [[], []]);
+});
+
+test('a document ZapSign says is not there is a wrong call: nothing is asked', async () => {
+  const { server, asked } = modernServer({ fetch: async (url, init) => { asked.push(`${init.method} ${url}`); return url.includes('001') ? reply(404, { detail: 'Not found.' })() : reply(200, DOC)(); } });
+  const r = await modernTool(server, 'repeat_write', again('delete_document', docs(3)));
+  assert.equal(r.result.isError, true);
+  assert.match(said(r), /call 2: ZapSign has no document doc-token-001.*Nothing was sent/s);
+  assert.deepEqual(changes(asked), []);
+});
+
+test('its approval is good for that very list, once', async () => {
+  const seen = [];
+  const { server } = modernServer({ fetch: repeatFetch(seen) });
+  const args = again('delete_document', docs(3));
+  const state = async () => (await modernTool(server, 'repeat_write', args)).result.requestState;
+  const retry = (other, requestState) => modernTool(server, 'repeat_write', other, { inputResponses: approve, requestState }, {}, 2);
+  for (const other of [again('delete_document', docs(2)), again('delete_document', docs(4)), again('delete_document', docs(3).reverse()), again('delete_signer_groups', docs(3))]) {
+    assert.match(said(await retry(other, await state())), /given for another call/);
+  }
+  assert.deepEqual(changes(seen), []);
+  // Neither does it serve for one of its calls, sent on its own.
+  const single = await modernTool(server, 'delete_document', docs(1)[0], { inputResponses: approve, requestState: await state() }, {}, 2);
+  assert.match(said(single), /given for another call/);
+  const requestState = await state();
+  assert.equal((await retry(args, requestState)).result.isError, undefined);
+  assert.equal(changes(seen).length, 3);
+  assert.match(said(await retry(args, requestState)), /already used once/);
+  assert.equal(changes(seen).length, 3);
+});
+
+test('a file of the list that changes after the form is not sent, nor are the others', async () => {
+  const { server, asked } = modernServer();
+  const files = [fileAt('ana.pdf'), fileAt('beto.pdf')];
+  const args = again('create_document', files.map((file_path, i) => ({ file_path, body: { name: `NDA ${i}` } })));
+  const first = await modernTool(server, 'repeat_write', args);
+  assert.match(confirmOf(first).params.message, /\nname, file_path, in the folder: "NDA 0", "ana\.pdf" \(PDF, 17 bytes\),\s"[^"]+"; "NDA 1", "beto\.pdf" \(PDF, 17 bytes\),/);
+  fs.writeFileSync(files[1], '%PDF-1.7 another');
+  const r = await modernTool(server, 'repeat_write', args, { inputResponses: approve, requestState: first.result.requestState }, {}, 2);
+  assert.match(said(r), /the file changed after the user saw its form/);
+  assert.deepEqual(changes(asked), []);
+});
+
+test('declined or closed, none of its calls is sent', async () => {
+  for (const [result, why] of [[{ action: 'decline' }, /the user declined it/], [{ action: 'cancel' }, /the user closed its form/], [{ action: 'accept', content: { confirm: false } }, /without ticking/]]) {
+    const { server, out, asked } = await formClient();
+    const pending = tool(server, 'repeat_write', again('create_webhook', HOOKS));
+    await settle();
+    await answer(server, forms(out)[0], result);
+    const r = await pending;
+    assert.equal(r.result.isError, true);
+    assert.match(said(r), why);
+    assert.deepEqual(changes(asked), []);
+  }
+});
+
+test('it stops at the first error and says which calls were done, which failed and which were not sent', async () => {
+  const seen = [];
+  const logRoot = temp('zs-');
+  const { server } = modernServer({ logRoot, fetch: repeatFetch(seen, (n) => (n === 2 ? reply(400, { detail: 'Already signed.' }) : reply(200, { done: n }))()) });
+  const r = await approved(server, 'repeat_write', again('delete_document', docs(4)));
+  assert.equal(r.result.isError, true);
+  assert.match(said(r), /^1 of 4 calls of delete_document was done; call 2 failed; calls 3 and 4 were not sent\./);
+  assert.match(said(r), /call 2: ZapSign \(sandbox\) answered 400: .*Already signed/);
+  assert.equal(changes(seen).length, 2);
+  // Each one that went kept its copy first.
+  assert.deepEqual(lines(logRoot).map((line) => [line.arguments.doc_token, line.sent, line.status]), [
+    ['doc-token-000', false, null], ['doc-token-000', undefined, 200], ['doc-token-001', false, null], ['doc-token-001', undefined, 400],
+  ]);
+});
+
+test('a call that got no answer stops the rest and is said to have perhaps arrived', async () => {
+  const seen = [];
+  const { server } = modernServer({ fetch: repeatFetch(seen, async (n) => { if (n === 2) throw new TypeError('fetch failed'); return reply(200, {})(); }) });
+  const r = await approved(server, 'repeat_write', again('resend_notifications', docs(3)));
+  assert.equal(r.result.isError, true);
+  assert.match(said(r), /^1 of 3 calls of resend_notifications was done; call 2 got no answer and may have arrived; call 3 was not sent\./);
+  assert.match(said(r), /fetch failed.*check with a read before sending it again/s);
+  assert.equal(changes(seen).length, 2);
+});
+
+test('a call whose copy cannot be kept is not sent, nor are those after it', async () => {
+  const seen = [];
+  let reading = 0;
+  const { server } = modernServer({ fetch: async (url, init) => { if (init.method === 'GET') { reading += 1; if (reading > 4) return reply(500, {})(); } return repeatFetch(seen)(url, init); } });
+  const r = await approved(server, 'repeat_write', again('delete_document', docs(3)));
+  assert.match(said(r), /^1 of 3 calls of delete_document was done; call 2 could not be sent; call 3 was not sent\./);
+  assert.equal(changes(seen).length, 1);
+});
+
+test('a call the client cancels while it runs sends no more', async () => {
+  const seen = [];
+  let server;
+  const fetch = repeatFetch(seen, async (n) => { if (n === 2) await server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } }); return reply(200, {})(); });
+  ({ server } = modernServer({ fetch }));
+  const r = await approved(server, 'repeat_write', again('create_webhook', HOOKS));
+  assert.equal(changes(seen).length, 2);
+  assert.match(said(r), /^2 of 3 calls of create_webhook were done; call 3 was not sent: the call was cancelled\./);
+  assert.equal(r.result.isError, true);
+});
+
+test('while it runs the client hears how many are done', async () => {
+  const { server, out } = await formClient();
+  const pending = call(server, 'tools/call', { name: 'repeat_write', arguments: again('create_webhook', HOOKS), _meta: { progressToken: 'p' } });
+  await settle();
+  await answer(server, forms(out)[0], accept);
+  await pending;
+  assert.deepEqual(out.filter((message) => message.method === 'notifications/progress').map(({ params }) => params.message), ['1 of 3 sent', '2 of 3 sent', '3 of 3 sent']);
+});
+
+test('it asks as the write it repeats does, at each level', async () => {
+  for (const [level, name, calls, asks] of [
+    ['all', 'create_webhook', HOOKS, true], ['destructive', 'create_webhook', HOOKS, false], ['destructive', 'delete_document', docs(2), true], ['none', 'delete_document', docs(2), false],
+  ]) {
+    const logRoot = temp('zs-');
+    const { server, asked } = modernServer({ level, logRoot });
+    const r = await modernTool(server, 'repeat_write', again(name, calls));
+    assert.equal(r.result.resultType, asks ? 'input_required' : 'complete', `${level} ${name}`);
+    assert.equal(changes(asked).length, asks ? 0 : calls.length, `${level} ${name}`);
+    if (!asks) assert.ok(lines(logRoot).every((line) => line.asked === false));
+  }
+});
+
+test('a client that cannot ask is offered it only when some write goes without asking, and never for one that asks', async () => {
+  const plain = { capabilities: {}, name: 'other' };
+  const offered = async (level, meta) => (await modernCall(modernServer({ level }).server, 'tools/list', {}, meta)).result.tools.find((row) => row.name === 'repeat_write');
+  for (const meta of [plain, { ...CLAUDE, capabilities: {} }]) {
+    assert.equal(await offered('all', meta), undefined);
+    for (const level of ['destructive', 'none']) assert.equal((await offered(level, meta))._meta, undefined);
+    const { server, asked } = modernServer({ level: 'destructive' });
+    const r = await modernTool(server, 'repeat_write', again('delete_document', docs(2)), {}, meta);
+    assert.equal(r.error.code, -32021);
+    assert.deepEqual(asked, []);
+    assert.equal((await modernTool(server, 'repeat_write', again('create_webhook', HOOKS), {}, meta)).result.isError, undefined);
+  }
+  assert.match((await offered('all', {})).description, /Runs only after the user approves the whole list, in one form\.$/);
+  assert.match((await offered('destructive', {})).description, /Asks the user, once for the whole list, when the write it repeats asks\.$/);
+  assert.match((await offered('none', {})).description, /Runs at once: this server was set up not to ask for it\.$/);
+});
+
+test('a write that gives a task on its own gives its first answer when repeated', async () => {
+  const { server } = modernServer({ fetch: reply(200, { check_id: CHECK_ID, status: 'not_started' }) });
+  const calls = ['71423860', '71423861'].map((national_id) => ({ body: { ...CHECK_CALL.body, national_id } }));
+  const r = await approved(server, 'repeat_write', again('create_background_check', calls), FOLLOWS);
+  assert.equal(r.result.resultType, 'complete');
+  assert.match(said(r), /^All 2 calls of create_background_check were done\./);
 });
