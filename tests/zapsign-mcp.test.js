@@ -2598,14 +2598,28 @@ test('its approval is good for that very list, once', async () => {
 
 test('a file of the list that changes after the form is not sent, nor are the others', async () => {
   const { server, asked } = modernServer();
-  const files = [fileAt('ana.pdf'), fileAt('beto.pdf')];
+  // In one folder, since two whose paths are as long as macOS makes them do not fit in a form.
+  const files = [fileAt('ana.pdf')];
+  files.push(path.join(path.dirname(files[0]), 'beto.pdf'));
+  fs.writeFileSync(files[1], PDF);
   const args = again('create_document', files.map((file_path, i) => ({ file_path, body: { name: `NDA ${i}` } })));
   const first = await modernTool(server, 'repeat_write', args);
-  assert.match(confirmOf(first).params.message, /\nname, file_path, in the folder: "NDA 0", "ana\.pdf" \(PDF, 17 bytes\),\s"[^"]+"; "NDA 1", "beto\.pdf" \(PDF, 17 bytes\),/);
+  assert.match(confirmOf(first).params.message, /\nname, file_path: "NDA 0", "ana\.pdf" \(PDF, 17 bytes\); "NDA 1",\n"beto\.pdf" \(PDF, 17 bytes\)\nIn all: in the folder "[^"]+"\n/);
   fs.writeFileSync(files[1], '%PDF-1.7 another');
   const r = await modernTool(server, 'repeat_write', args, { inputResponses: approve, requestState: first.result.requestState }, {}, 2);
   assert.match(said(r), /the file changed after the user saw its form/);
   assert.deepEqual(changes(asked), []);
+});
+
+test('the folder of all its files is shown by its two ends when it is long', async () => {
+  const { server } = modernServer();
+  const folder = path.join(fs.realpathSync(temp('zs-file-')), 'a folder with quite a long name', 'and another one inside it', 'signed contracts');
+  fs.mkdirSync(folder, { recursive: true });
+  const files = ['ana.pdf', 'beto.pdf'].map((name) => { const file = path.join(folder, name); fs.writeFileSync(file, PDF); return file; });
+  const { message } = confirmOf(await modernTool(server, 'repeat_write', again('create_document', files.map((file_path, i) => ({ file_path, body: { name: `NDA ${i}` } }))))).params;
+  const line = message.split('\n').find((one) => one.startsWith('In all: '));
+  assert.equal(line, `In all: in the folder "${folder.slice(0, 15)}…${folder.slice(-34)}"`);
+  assert.equal([...line].length, 74);
 });
 
 test('declined or closed, none of its calls is sent', async () => {
@@ -2750,6 +2764,18 @@ const documentOf = (token, name, over = {}) => ({
 const extraOf = (token, name) => ({ token, name, original_file: `${FILES_HOST}/${token}/original.pdf`, signed_file: `${FILES_HOST}/${token}/signed.pdf` });
 const filesOf = (r) => JSON.parse(said(r).split('\n\n')[1]);
 
+// A path as the form shows it: whole, or both its ends when it is long, as the temporary folder of macOS is.
+const inForm = (place) => (place.length > 66 ? `${place.slice(0, 20)}…${place.slice(-45)}` : place);
+
+test('a folder with a long path is shown by its two ends, on one line', async () => {
+  const folder = path.join(fs.realpathSync(temp('zs-pdf-')), 'a folder with quite a long name', 'and another one inside it', 'signed contracts');
+  fs.mkdirSync(folder, { recursive: true });
+  const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana') });
+  const line = confirmOf(await modernTool(server, 'download_documents', { doc_tokens: [ANA], folder })).params.message.split('\n')[1];
+  assert.equal(line, `Into "${folder.slice(0, 20)}…${folder.slice(-45)}"`);
+  assert.ok(line.length <= 74 && line.endsWith('signed contracts"'), line);
+});
+
 test('download_documents asks first, saying what the agent will be able to read, how many and where', async () => {
   const folder = temp('zs-pdf-');
   const { server, files } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana'), [LUIS]: documentOf(LUIS, 'NDA Luis') });
@@ -2757,7 +2783,7 @@ test('download_documents asks first, saying what the agent will be able to read,
   const { message, requestedSchema } = confirmOf(r).params;
   assert.equal(message, [
     'Download 2 documents (signed, with their extras) from ZapSign sandbox?',
-    `Into "${fs.realpathSync(folder)}"`,
+    `Into "${inForm(fs.realpathSync(folder))}"`,
     'The agent will be able to read the PDFs whole, personal data included.',
     'Documents (2): "NDA Ana", "NDA Luis"',
     '',
@@ -2785,7 +2811,7 @@ test('each file goes to the folder, closed to others, and the answer says its pa
     return { token, name, ...extra, path: path.join(folder, names[i]), bytes: text.length, sha256: sha(text), signed: '1 of 2' };
   }));
   // The key goes to ZapSign's API only, and the link to nobody but the host of the files.
-  for (const { url, init } of sent.filter(({ url }) => url.startsWith(FILES_HOST))) assert.doesNotMatch(JSON.stringify([url, init.headers ?? {}]), /k-123456789|authorization/i);
+  for (const { url, init } of sent.filter(({ url }) => new URL(url).origin === FILES_HOST)) assert.doesNotMatch(JSON.stringify([url, init.headers ?? {}]), /k-123456789|authorization/i);
   assert.doesNotMatch(JSON.stringify(r), /secret-link|amazonaws/);
   const kept = lines(logRoot).at(-1);
   assert.deepEqual([kept.tool, kept.arguments.doc_tokens, kept.response.length], ['download_documents', [ANA], 2]);
@@ -2969,6 +2995,8 @@ const slow = () => {
   };
   return { file, open: () => open() };
 };
+// The first file is whole and the second one is not: a file on its way alone may be the first.
+const secondOnItsWay = (folder) => { const names = fs.readdirSync(folder); return names.includes(`${ANA}-signed.pdf`) && names.some((name) => name.endsWith('.part')); };
 const until = async (fits) => { for (let i = 0; i < 400 && !(await fits()); i += 1) await new Promise((resolve) => { setTimeout(resolve, 5); }); };
 
 test('a client without tasks waits for the files and hears how it goes; cancelled, the one on its way is deleted', async () => {
@@ -2979,7 +3007,7 @@ test('a client without tasks waits for the files and hears how it goes; cancelle
   const pending = call(server, 'tools/call', { name: 'download_documents', arguments: { doc_tokens: [ANA, LUIS], folder }, _meta: { progressToken: 'p' } }, 9);
   await until(() => forms(out).length > 0);
   await answer(server, forms(out)[0], accept);
-  await until(() => fs.readdirSync(folder).some((name) => name.endsWith('.part')));
+  await until(() => secondOnItsWay(folder));
   assert.ok(out.some((message) => message.method === 'notifications/progress' && message.params.message === '1 of 2 documents done'));
   await server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 9 } });
   const r = await pending;
@@ -3012,7 +3040,7 @@ test('a task that is cancelled stops, deletes what was half way, keeps what was 
   const { file } = slow();
   const { server } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana'), [LUIS]: documentOf(LUIS, 'NDA Luis') }, { level: 'none', file: (url, init) => (url.includes(LUIS) ? file(url, init) : null) });
   const { taskId } = (await modernTool(server, 'download_documents', { doc_tokens: [ANA, LUIS], folder }, {}, FOLLOWS)).result;
-  await until(() => fs.readdirSync(folder).some((name) => name.endsWith('.part')));
+  await until(() => secondOnItsWay(folder));
   await taskCall(server, 'tasks/cancel', taskId);
   const { status, statusMessage } = (await taskCall(server, 'tasks/get', taskId)).result;
   assert.equal(status, 'cancelled');
@@ -3025,7 +3053,7 @@ test('after a restart, a download that had not ended is a failed task that names
   const { file } = slow();
   const { server, build, seen } = downloads({ [ANA]: documentOf(ANA, 'NDA Ana'), [LUIS]: documentOf(LUIS, 'NDA Luis') }, { level: 'none', file: (url, init) => (url.includes(LUIS) ? file(url, init) : null) });
   const { taskId } = (await modernTool(server, 'download_documents', { doc_tokens: [ANA, LUIS], folder }, {}, FOLLOWS)).result;
-  await until(() => fs.readdirSync(folder).some((name) => name.endsWith('.part')));
+  await until(() => secondOnItsWay(folder));
   // The first process is gone without a word: another one is asked.
   const asked = seen.length;
   const next = build();

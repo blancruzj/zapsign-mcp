@@ -552,6 +552,12 @@ const TELLS = /^(?:signer_)?send_automatic_|^notify_signer$/;
 const asksToTell = (value) => value !== null && typeof value === 'object'
   && Object.entries(value).some(([name, inner]) => (inner === true && TELLS.test(name)) || asksToTell(inner));
 
+// A path, or its two ends when it is longer than so many letters: they say more than its start alone.
+const ends = (place, first, last) => {
+  const letters = [...plain(place)];
+  return JSON.stringify(letters.length > first + last + 1 ? `${letters.slice(0, first).join('')}…${letters.slice(-last).join('')}` : letters.join(''));
+};
+
 // One call of several as their form tells it (../lib/repeat.js): what it acts on, by the name and
 // the status that `found` has for it, and every field.
 function callIn(args, file, target, found) {
@@ -579,7 +585,7 @@ function callIn(args, file, target, found) {
       ...(plainPeople ? [{ name: 'signers', text: people.map(person).join(' + '), same: canonical(people) }] : []),
       ...(file ? [
         { name: 'file_path', text: `${quoted(path.basename(givenPath), 60)} (${FILE_KINDS[file.kind].called}, ${bytes(file.data.length)})`, same: `${givenPath} ${file.digest}` },
-        { name: 'in the folder', text: quoted(path.dirname(givenPath), 60), same: path.dirname(givenPath) },
+        { name: 'in the folder', text: JSON.stringify(plain(path.dirname(givenPath))), brief: ends(path.dirname(givenPath), 15, 34), same: path.dirname(givenPath) },
       ] : []),
     ],
   };
@@ -1178,11 +1184,9 @@ function createServer({
       const sumUp = async () => {
         const found = await pooled(tokens, AT_ONCE, (docToken) => lookUp({ called: 'Document', reader: 'get_document', token: docToken }, key));
         const names = found.map((it, i) => it.name ?? `${tokens[i]} (${it.missing ? 'not found' : 'name not read'})`);
-        const letters = [...plain(folder)];
         return [
           `Download ${count(tokens.length, 'document')} (${version}, ${extras ? 'with their extras' : 'without extras'}) from ZapSign ${settings.live ? 'PRODUCTION' : environment}?`,
-          // Both ends of a long path say more than its start alone.
-          `Into ${JSON.stringify(letters.length > 66 ? `${letters.slice(0, 20).join('')}…${letters.slice(-45).join('')}` : letters.join(''))}`,
+          `Into ${ends(folder, 20, 45)}`,
           'The agent will be able to read the PDFs whole, personal data included.',
           ...fitting('Documents', names),
         ].join('\n');
