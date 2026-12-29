@@ -302,15 +302,16 @@ takes them, and only a secret is not shown. How each thing stands (its status) w
 room for it, it is what goes first. When the calls do not fit, nothing is asked and the agent is told how many
 do. Two fields that would read the same are refused, since you could not tell which one is sent.
 
-Your approval is for that very list, once. The calls go one by one, in order, each with the copy it keeps and its
-own line in the log, and stop at the first that fails or whose answer the log could not keep; the agent is told
-which were done, which failed (or may have arrived without an answer) and which were not sent. It does not take `sign_in_batch` or `download_documents`,
-which already take many.
+Your approval is for that very list, once. The calls go one by one, in order, each with the copy it keeps and
+its own line in the log, and stop at the first that fails or whose answer the log could not keep; the agent is
+told which were done, which failed (or may have arrived without an answer) and which were not sent. It does not
+take `sign_in_batch` or `download_documents`, which already take many.
 
 What the calls act on is there by its whole name while it fits. When it does not, what the names share is said
 once and each shows what follows, cut short and never so short that two read the same: `Document "Package A…":
-3520079…; 3520080…`. One whose name could not be read shows the end of its token. The agent is asked to show you before, in the chat, the
-list with the full names and ids. Twelve documents with names like that one fit in a form.
+3520079…; 3520080…`. One whose name could not be read shows the end of its token. The agent is asked to show you
+before, in the chat, the list with the full names and ids. Twelve documents with names like that one fit in a
+form.
 
 **The PDFs of your documents.** `download_documents` takes 1 to 25 document tokens and the absolute path of a folder
 that already exists, and brings the signed PDFs (or the `original` ones), with the extra documents of each
@@ -419,9 +420,10 @@ on the client:
   Declining, closing the form, leaving it unanswered for 10 minutes or cancelling the call sends nothing. The
   form comes from the server, so allowing the tool in the client ("Always allow", an allowlist) does not skip it.
 - **A Claude Code too old to show forms** asks with its own prompt, because the write carries the
-  `anthropic/requiresUserInteraction` mark. It is not offered `repeat_write` for writes that ask, since only the
-  server's form shows a list whole.
+  `anthropic/requiresUserInteraction` mark. It is not offered `repeat_write` for writes that ask, nor
+  `download_documents` while it asks, since only the server's form shows what they do whole.
 - **Any other client** is offered the reads, and only the writes you chose not to be asked for.
+  `download_documents` is not a read: such a client gets it only at the level `none`.
 
 **MCP 2026-07-28.** A client that speaks the stateless revision of MCP sends
 its protocol version, capabilities and name with every request instead of opening with `initialize`, and
@@ -483,8 +485,10 @@ A pull request runs those of what it changes for the model, and a release runs t
    plugin follows `main`, so its users can update to a version npm does not have yet: release and approve
    soon after the merge.
 3. The [`publish`](.github/workflows/publish.yml) workflow checks the tag against the version, runs every
-   eval and the tests, and stages the version on npm through npm's trusted publishing (no token). If an
-   eval fails nothing is staged; running the job again plays only what had not passed.
+   eval and the tests, and stages the version on npm through npm's trusted publishing (no token). The evals
+   need the repository's secret `ANTHROPIC_API_KEY`, a key of the [Claude Console](https://platform.claude.com)
+   with credit: without it nothing is staged. If an eval fails nothing is staged either; running the job
+   again plays only what had not passed.
 4. Approve the staged version on [npmjs.com](https://www.npmjs.com/package/zapsign-mcp) with 2FA. Only
    then does it go live, and the workflow lists it in the
    [MCP Registry](https://registry.modelcontextprotocol.io). It waits an hour for the approval; after

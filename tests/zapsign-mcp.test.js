@@ -2348,6 +2348,12 @@ test('no skill suggests a reason of its own for a check that failed', () => {
   for (const one of fs.readdirSync(SKILLS)) assert.doesNotMatch(fs.readFileSync(path.join(SKILLS, one, 'SKILL.md'), 'utf8'), /had expired|was blurred/, one);
 });
 
+test('the README says what a release needs, and what a client without forms is not offered', () => {
+  const readme = fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8').replace(/\s+/g, ' ');
+  assert.match(readme.slice(readme.indexOf('### Releasing')), /secret `ANTHROPIC_API_KEY`/);
+  assert.match(readme, /not offered `repeat_write` for writes that ask, nor `download_documents`/);
+});
+
 test('the README says how many tools there are', () => {
   const readme = fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
   assert.ok(readme.includes(`**${EVERY} tools**`) && readme.includes(`each have all ${EVERY}.`), String(EVERY));
