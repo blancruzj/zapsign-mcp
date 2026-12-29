@@ -2840,7 +2840,7 @@ test('its approval is good for that very list, once', async () => {
 
 test('a file of the list that changes after the form is not sent, nor are the others', async () => {
   const { server, asked } = modernServer();
-  // In one folder, since two whose paths are as long as macOS makes them do not fit in a form.
+  // In one folder, which is long on macOS.
   const files = [fileAt('ana.pdf')];
   files.push(path.join(path.dirname(files[0]), 'beto.pdf'));
   fs.writeFileSync(files[1], PDF);
@@ -2853,12 +2853,49 @@ test('a file of the list that changes after the form is not sent, nor are the ot
   assert.deepEqual(changes(asked), []);
 });
 
+// A folder whose path is so many letters long, wherever this system keeps its temporary files.
+function folderOf(letters) {
+  const parent = fs.realpathSync(temp('zs-file-'));
+  const folder = path.join(parent, 'signed-contracts-of-the-branch-'.repeat(10).slice(0, letters - parent.length - 2).concat('s'));
+  assert.equal(folder.length, letters);
+  fs.mkdirSync(folder);
+  return folder;
+}
+const filesIn = (folder, names) => names.map((name) => { const file = path.join(folder, name); fs.writeFileSync(file, PDF); return file; });
+
 test('the folder of all its files is shown whole, in two rows when it is long', async () => {
-  const folder = path.join(fs.realpathSync(temp('zs-file-')), 'a folder with quite a long name', 'and another one', 'signed contracts');
-  fs.mkdirSync(folder, { recursive: true });
-  const files = ['ana.pdf', 'beto.pdf'].map((name) => { const file = path.join(folder, name); fs.writeFileSync(file, PDF); return file; });
-  const message = inFour(await formOfRepeat(again('create_document', files.map((file_path) => ({ file_path, body: { lang: 'es' } })))));
-  assert.ok(message.replace(/\n/g, ' ').includes(`in the folder "${folder}"`), message);
+  const folder = folderOf(100);
+  const message = inFour(await formOfRepeat(again('create_document', filesIn(folder, ['ana.pdf', 'beto.pdf']).map((file_path) => ({ file_path, body: { lang: 'es' } })))));
+  // It is one word, longer than a row, so it goes on in the next one.
+  assert.ok(message.replace(/\s/g, '').includes(`inthefolder"${folder.replace(/\s/g, '')}"`), message);
+});
+
+test('a folder that does not fit whole shows both its ends, since it is not sent', async () => {
+  const folder = folderOf(180);
+  const args = (many_, body) => again('create_document', filesIn(folder, Array.from({ length: many_ }, (_, i) => `contract-${i}.pdf`)).map((file_path, i) => ({ file_path, body: { name: `NDA ${i}`, ...body } })));
+  const message = inFour(await formOfRepeat(args(2, { lang: 'es' })));
+  const [, first, last] = message.replace(/\s/g, '').match(/inthefolder"([^"…]+)…([^"…]+)"/);
+  const whole = folder.replace(/\s/g, '');
+  assert.ok(whole.startsWith(first) && whole.endsWith(last) && first.length >= 7 && last.length >= 15, message);
+  // What is sent never gives way to it: the calls that do not fit are not asked for.
+  const { server, out } = modernServer();
+  const r = await modernTool(server, 'repeat_write', args(12, { lang: 'es' }));
+  assert.match(said(r), /only the first \d fit: send them in lots/);
+  assert.deepEqual(out, []);
+});
+
+test('files of two folders whose ends are the same show each folder whole, or are not asked for', async () => {
+  const parent = folderOf(110);
+  const file = (client) => { const folder = path.join(parent, client, 'documents of 2026'); fs.mkdirSync(folder, { recursive: true }); return filesIn(folder, ['nda.pdf'])[0]; };
+  const lot = (...clients) => again('create_document', clients.map((client) => ({ file_path: file(client), body: {} })));
+  // Told apart by what their ends show.
+  const message = inFour(await formOfRepeat(lot('ana', 'luis')));
+  assert.match(message.replace(/\n/g, ' '), /a\/documents of 2026".*s\/documents of 2026"/);
+  const { server, out } = modernServer();
+  const deep = 'the same folder for every client/';
+  const r = await modernTool(server, 'repeat_write', lot(`ana/${deep}`, `luis/${deep}`));
+  assert.match(said(r), /not even two fit: send them one at a time/);
+  assert.deepEqual(out, []);
 });
 
 test('declined or closed, none of its calls is sent', async () => {

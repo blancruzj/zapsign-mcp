@@ -569,7 +569,8 @@ const onlyVariables = (value) => Array.isArray(value) && value.length > 0
 
 // One call of several as their form tells it (../lib/repeat.js): what it acts on, by the name and
 // the status that `found` has for it, and every field, each with its place in the call (`at`).
-function callIn(args, file, target, found) {
+// `folderRead` says how the folder of its file reads.
+function callIn(args, file, target, found, folderRead) {
   const { body, file_path: givenPath, ...others } = args;
   const aboutTarget = (name, value) => target && name === target.name && value === target.token;
   const parts = Object.entries(others).filter(([name, value]) => !aboutTarget(name, value)).flatMap(([name, value]) => partsOf({ [name]: value }));
@@ -589,10 +590,19 @@ function callIn(args, file, target, found) {
       ...parts,
       ...(file ? [
         { name: 'file_path', at: ['file_path'], text: `${JSON.stringify(plain(path.basename(givenPath)))} (${FILE_KINDS[file.kind].called}, ${bytes(file.data.length)})`, same: `${givenPath} ${file.digest}` },
-        { name: 'in the folder', at: ['file_path', 'folder'], text: JSON.stringify(plain(path.dirname(givenPath))), same: path.dirname(givenPath) },
+        { name: 'in the folder', at: ['file_path', 'folder'], text: folderRead(path.dirname(givenPath)), same: path.dirname(givenPath) },
       ] : []),
     ],
   };
+}
+
+// The ways to read the folders that the files of these calls come from: whole, and then by both ends,
+// shorter each time. They are where this server reads and are not sent, so they give way when the form
+// has no room; but not so much that two of them would read the same.
+function foldersIn(calls) {
+  const folders = [...new Set(calls.filter((one) => one.file_path !== undefined).map((one) => path.dirname(one.file_path)))];
+  const byEnds = [[12, 34], [8, 20]].map(([first, last]) => (folder) => ends(folder, first, last));
+  return [(folder) => JSON.stringify(plain(folder)), ...byEnds.filter((read) => folders.length > 0 && new Set(folders.map(read)).size === folders.length)];
 }
 
 function createServer({
@@ -1129,7 +1139,12 @@ function createServer({
           repeated.destructive ? 'DESTRUCTIVE.' : '', repeated.billed ? 'Billed.' : '', repeated.notifies || asksToTell(calls) ? 'Messages people.' : '',
         ].filter(Boolean);
         const head = (many) => [`Send ${many} × ${repeated.name} to ZapSign ${settings.live ? 'PRODUCTION' : environment}?`, ...means];
-        const { message, fits, alike, twice } = formOfMany(head, calls.map((one, i) => callIn(one, files[i], targets[i], found[i])));
+        let form;
+        for (const folderRead of foldersIn(calls)) {
+          form = formOfMany(head, calls.map((one, i) => callIn(one, files[i], targets[i], found[i], folderRead)));
+          if (form.fits === undefined) break;
+        }
+        const { message, fits, alike, twice } = form;
         if (message) return message;
         if (twice) return { wrong: wrongly(`two different fields would read as '${twice}' in the form, so the user could not tell which one is sent: take out the one that ${repeated.name} does not take, or send each call on its own`) };
         if (alike) return { wrong: wrongly(`calls ${alike[0] + 1} and ${alike[1] + 1} would read the same in the form, so the user could not tell them apart: send one of them on its own`) };
