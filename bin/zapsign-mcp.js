@@ -158,7 +158,7 @@ const write = (name, method, template, description, options = {}) => ({
 const NO_BODY = { body: 'none' };
 const TOOLS = [
   read('get_document', '/api/v1/docs/{doc_token}/',
-    'One document by its token: status, dates, and each signer with their status and signed_at.'),
+    'One document by its token: status, dates, and each signer with their status and signed_at. For the state of several documents, get_documents_status gives them all in one answer.'),
   read('list_documents', '/api/v1/docs/',
     'Documents of the account, one page at a time, the oldest first unless sort_order is desc. created_from and created_to go together: to see from one day on, give today as the other. A deleted document is listed too, with deleted: true and the status it had. Each extra document of an envelope is a row of its own that does not say so and stays pending whatever becomes of its envelope: get_document of an extra gives only its name, its files and parent_doc_token, the envelope whose status counts. A refused document is asked for as refused and comes back as recusado.', {
       page: { type: 'integer', minimum: 1 },
@@ -192,7 +192,7 @@ const TOOLS = [
       end_date: { type: 'string', description: 'YYYY-MM-DD' },
     }, { csv: true }),
   read('get_background_check', '/api/v1/checks/{check_id}/',
-    'A background check by its id: who was checked, status (not_started, in_progress, delayed, error, completed), type, country, and whether its PDF report is ready. Ids, dates of birth and the report link stay in the log.'),
+    'A background check by its id: who was checked, status (not_started, in_progress, delayed, error, completed), type, country, and whether its PDF report is ready. What each database found is not here: get_background_check_details gives it, with the check_id alone. Ids, dates of birth and the report link stay in the log.'),
   read('get_background_check_details', '/api/v1/checks/{check_id}/details/',
     'What each database consulted by a background check returned: database, result, severity, the name found and the labels of what it found. The values found stay in the log.', {
       lang: { type: 'string', enum: ['es', 'en', 'pt-br'] },
