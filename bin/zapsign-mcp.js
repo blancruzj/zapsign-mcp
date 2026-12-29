@@ -292,7 +292,7 @@ const LOCAL_TOOLS = [
     tool: { type: 'string', description: 'Name of the write to repeat' },
     calls: { type: 'array', items: { type: 'object' }, minItems: 2, maxItems: MOST_REPEATED, description: 'The arguments of each call, as that write takes them, in the order to send them' },
   }, ['tool', 'calls'],
-  `Sends several calls of one write of this server, 2 to ${MOST_REPEATED}, one by one and in order, with a single approval of the whole list. Use it instead of calling the same write many times. All are checked before the user is asked: with one wrong, none is sent. It stops at the first that fails, and says which were done, which failed and which were not sent. The user must see every call whole in the form, so fewer may fit: the answer then says how many. Not for sign_in_batch, which already signs many.`, {
+  `Sends several calls of one write of this server, 2 to ${MOST_REPEATED}, one by one and in order, with a single approval of the whole list. Use it instead of calling the same write many times. All are checked before the user is asked: with one wrong, none is sent. It stops at the first that fails, and says which were done, which failed and which were not sent. The form shows whole every value that is sent, so fewer may fit: the answer then says how many. It cuts names short, so first show the user in the chat, in this same answer, a list with the full name and id of what each call acts on. Not for sign_in_batch, which already signs many.`, {
     repeats: true,
     asking: { all: 'Runs only after the user approves the whole list, in one form.', destructive: 'Asks the user, once for the whole list, when the write it repeats asks.' },
     form: { title: 'Send all these calls to ZapSign', yes: 'Yes sends all of them. No, or no answer, sends none.', does: 'send them all' },
@@ -579,7 +579,7 @@ function callIn(args, file, target, found) {
     else parts.push(...partsOf({ [name]: value }, Object.hasOwn(others, name) ? 'body.' : '', ['body']));
   }
   return {
-    ...(target ? { called: target.called, about: found.name ?? `${target.token} (name not read)`, id: target.token } : {}),
+    ...(target ? { called: target.called, about: found.name ?? `${target.token} (name not read)`, id: target.token, name: found.named, note: found.name === undefined ? ' (name not read)' : ' (no name)' } : {}),
     parts: [
       ...(target && found.status !== '' ? [{ name: 'its status', at: ['found', 'status'], read: true, text: found.status ?? 'not read', same: found.status ?? '' }] : []),
       ...parts,
@@ -799,6 +799,7 @@ function createServer({
         const name = target.reader === 'get_signer' ? person(it) : quoted(it.name);
         return {
           name,
+          named: it.name,
           status,
           text: `${target.called} ${name}${status ? ` (${status})` : ''}`,
           signers: signers.length > 0 ? fitting('Its signers', signers.map((signer) => `${quoted(signer.name ?? '', 30)} ${cut(plain(signer.status ?? ''), 20)}`))[0] : '',

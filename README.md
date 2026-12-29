@@ -307,6 +307,11 @@ own line in the log, and stop at the first that fails; the agent is told which w
 have arrived without an answer) and which were not sent. It does not take `sign_in_batch` or `download_documents`,
 which already take many.
 
+What the calls act on is there by its whole name while it fits. When it does not, what the names share is said
+once and each shows what follows, cut short and never so short that two read the same: `Document "Package A…":
+3520079…; 3520080…`. One whose name could not be read shows the end of its token. The agent is asked to show you before, in the chat, the
+list with the full names and ids. Twelve documents with names like that one fit in a form.
+
 **The PDFs of your documents.** `download_documents` takes 1 to 25 document tokens and the absolute path of a folder
 that already exists, and brings the signed PDFs (or the `original` ones), with the extra documents of each
 envelope unless told otherwise. The form says how many documents, into which folder, and that the agent will be

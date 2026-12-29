@@ -2557,11 +2557,88 @@ test('when a value does not fit whole beside so many calls, fewer calls fit; non
   assert.deepEqual(out, []);
 });
 
+// Documents with these names, in the order of their places.
+const namedAs = (names) => ({ fetch: async (url) => reply(200, { name: names[Number(url.match(/doc-token-(\d+)/)[1])], status: 'pending', signers: [] })() });
+const cancelled = (n, reason = 'Replaced by the version of January') => again('reject_document', docs(n).map((body) => ({ body: { ...body, rejected_reason: reason } })));
+
+test('twelve documents fit in one form: what their names share is said once, and each shows what follows, cut', async () => {
+  const names = Array.from({ length: 12 }, (_, i) => `Package A${3520079 + i} - Integration kit doc`);
+  assert.equal(inFour(await formOfRepeat(cancelled(12), namedAs(names))), [
+    'Send 12 × reject_document to ZapSign sandbox? DESTRUCTIVE.',
+    'Document "Package A…": 3520079…; 3520080…; 3520081…; 3520082…; 3520083…;',
+    '3520084…; 3520085…; 3520086…; 3520087…; 3520088…; 3520089…; 3520090…',
+    'In all: rejected_reason "Replaced by the version of January"',
+  ].join('\n'));
+});
+
+test('ten fit too when their names end differently, or share nothing', async () => {
+  const ends = ['Integration kit doc', 'Annex of prices', 'Lease', 'Privacy notice', 'Data sheet', 'Power of attorney', 'NDA', 'Services agreement', 'Minutes', 'Receipt'];
+  const people = ['Ana López', 'Beto Cruz', 'Carla Soto', 'Diego Paz', 'Elena Ríos', 'Fabio Lima', 'Gloria Paz', 'Hugo Vera', 'Irma Solís', 'Julio Mora'];
+  for (const names of [ends.map((end, i) => `Package A${3520079 + i} - ${end}`), ends.map((end) => `Package A3520079 - ${end}`), people.map((name) => `Services agreement 2027 of the south-east branch with ${name}`), ends.map((end, i) => `${end} of ${people[i]}`)]) {
+    const message = inFour(await formOfRepeat(cancelled(10), namedAs(names)));
+    const [, about] = message.replace(/\n/g, ' ').match(/^Send 10 × .*?DESTRUCTIVE\. Document(?: "[^"]+…")?: (.*) In all: rejected_reason "Replaced by the version of January"$/);
+    const told = about.split('; ').map((one) => one.replace(/["…]/g, ''));
+    assert.equal(new Set(told).size, 10, message);
+    // Each says the start of what is its own, at least seven letters of it or all there is.
+    told.forEach((one, i) => assert.ok(names[i].includes(one) && (one.length >= 6 || names[i].endsWith(one)), `${one} of ${names[i]}`));
+  }
+});
+
+test('two that would read the same when they are cut are made longer until they do not', async () => {
+  const names = ['Integration kit, first part', 'Integration kit, second part', 'Integration kit, sixth part', ...Array.from({ length: 5 }, (_, i) => `${'ABCDE'[i]} lease of the warehouse number ${i}`)];
+  const message = inFour(await formOfRepeat(cancelled(8), namedAs(names)));
+  const told = [...message.replace(/\n/g, ' ').matchAll(/"(Integration kit[^"]*)"/g)].map((found) => found[1]);
+  assert.deepEqual(told.map((one) => one.replace('…', '').length > 'Integration kit, '.length), [true, true, true], message);
+  assert.equal(new Set(told).size, 3);
+  // With the same name they are told apart by the end of their tokens.
+  const same = inFour(await formOfRepeat(cancelled(10), namedAs(Array(10).fill('Services agreement for the south-east branch, 2027'))));
+  assert.match(same, /\nDocument "Services agr…": …oken-000; …oken-001; /);
+});
+
+test('calls that act on things of two kinds, or on none that is known, are told as they are', () => {
+  const { formOfMany, partsOf } = require('../lib/repeat.js');
+  const on = (called, i) => ({ called, id: `${called}-token-${i}`, name: `${called} of the branch ${i}`, about: `"${called} of the branch ${i}"`, parts: partsOf({ n: i }) });
+  const none = (i) => ({ parts: partsOf({ n: i }) });
+  for (const calls of [[on('Document', 1), none(2), on('Signer', 3)], [none(2), on('Signer', 3), on('Document', 1)]]) {
+    const { message } = formOfMany(() => ['Send 3?'], calls);
+    for (const one of ['"Document of the branch 1"', '"Signer of the branch 3"', 'not given']) assert.ok(message.includes(one), message);
+  }
+});
+
+test('names are cut only when they do not fit whole, and what is sent never is', async () => {
+  const names = ['Package A3520079 - Integration kit doc', 'Package A3520080 - Integration kit doc'];
+  assert.match(inFour(await formOfRepeat(cancelled(2), namedAs(names))).replace(/\n/g, ' '), /Document: "Package A3520079 - Integration kit doc"; "Package A3520080 - Integration kit doc"/);
+  const renamed = Array.from({ length: 5 }, (_, i) => ({ doc_token: docs(5)[i].doc_token, body: { name: `Package B${3520079 + i} - Kit` } }));
+  const message = inFour(await formOfRepeat(again('update_document', renamed), namedAs(Array.from({ length: 5 }, (_, i) => `Package A${3520079 + i} - Integration kit doc`))));
+  for (const { body } of renamed) assert.ok(message.replace(/\n/g, ' ').includes(`"${body.name}"`), message);
+  assert.match(message, /\nDocument "Package A…", name: 3520079/);
+});
+
+test('what follows the shared start is quoted when it could pass for more than one name', async () => {
+  const names = Array.from({ length: 7 }, (_, i) => `Package of the branch ${i}; ${i + 1}, "x": y and the rest of it`);
+  const message = inFour(await formOfRepeat(cancelled(7), namedAs(names)));
+  assert.match(message, /Document "Package of the branch…": "0; 1, \\"x[^;]*…"; "1; 2, /);
+});
+
+test('one whose name cannot be read shows the end of its token, and says so', async () => {
+  const names = Array.from({ length: 10 }, (_, i) => `Package A${3520079 + i} - Integration kit doc`);
+  const read = namedAs(names).fetch;
+  const message = inFour(await formOfRepeat(cancelled(8), { fetch: async (url) => (url.includes('003') ? reply(503, {})() : read(url)) }));
+  assert.match(message.replace(/\n/g, ' '), /…oken-003 \(name not read\)/);
+  const empty = inFour(await formOfRepeat(cancelled(8), namedAs(names.map((name, i) => (i === 3 ? '' : name)))));
+  assert.match(empty.replace(/\n/g, ' '), /…oken-003 \(no name\)/);
+});
+
+test('the agent is asked to show the list whole in the chat before it calls repeat_write', async () => {
+  const { description } = (await modernCall(modernServer().server, 'tools/list')).result.tools.find(({ name }) => name === 'repeat_write');
+  assert.match(description, /first show the user in the chat[^.]*full name and id/);
+});
+
 test('two documents with the same name are told apart, and one whose name cannot be read shows its whole token', async () => {
   const names = { '000': 'NDA', '001': 'NDA' };
   const { server } = modernServer({ fetch: async (url) => { const name = names[url.match(/token-(\d+)/)[1]]; return name ? reply(200, { name, status: 'pending' })() : reply(503, {})(); } });
   const { message } = confirmOf(await modernTool(server, 'repeat_write', again('delete_document', docs(3)))).params;
-  assert.match(message, /\nDocument, its status: "NDA" …en-000, pending; "NDA" …en-001, pending;\s+doc-token-002 \(name not read\), not read\n/);
+  assert.match(message, /\nDocument, its status: "NDA" …oken-000, pending; "NDA" …oken-001, pending;\s+doc-token-002 \(name not read\), not read\n/);
 });
 
 test('a secret is not shown, and the form says when it is not the same in all', async () => {
