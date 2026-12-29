@@ -60,7 +60,7 @@ const readline = require('node:readline');
 // Found next to the real file, also through the link npm puts on the PATH.
 const { filter, filterCsv } = require('../lib/response-filter.js');
 const { bytes, count, cut, fields, fitting, plain, quoted, summary } = require('../lib/form.js');
-const { formOfMany, partsOf, placesOf } = require('../lib/repeat.js');
+const { formOfMany, partsOf, reportOf } = require('../lib/repeat.js');
 const { showEntry } = require('../lib/log-entry.js');
 const { loadSkills, EXTENSION: SKILLS_EXTENSION } = require('../lib/skills.js');
 const { pooled } = require('../lib/pool.js');
@@ -1009,7 +1009,7 @@ function createServer({
   }
 
   // One document as ZapSign gives it (`document`), or why it could not be read (`error`), with the
-  // entry of the log that keeps the whole answer (`id`).
+  // entry of the log that keeps the whole answer (`id`), or why none does (`why`).
   async function readDocument(tool, docToken, key) {
     let status = null;
     let text;
@@ -1024,9 +1024,9 @@ function createServer({
     try {
       document = JSON.parse(text);
     } catch { /* kept as the text it is */ }
-    const { id } = record(tool.name, { doc_token: docToken }, status, document ?? text);
-    if (status !== 200) return { error: `ZapSign answered ${status}`, id };
-    return isObject(document) ? { document, id } : { error: 'ZapSign answered 200 with something that is not a document', id };
+    const { id, why } = record(tool.name, { doc_token: docToken }, status, document ?? text);
+    if (status !== 200) return { error: `ZapSign answered ${status}`, id, why };
+    return isObject(document) ? { document, id, why } : { error: 'ZapSign answered 200 with something that is not a document', id, why };
   }
   // The token of the envelope an extra document is of, or null.
   const envelopeOf = (document) => (typeof document.parent_doc_token === 'string' && document.parent_doc_token !== '' ? document.parent_doc_token : null);
@@ -1046,7 +1046,7 @@ function createServer({
     const tokens = [...new Set(args.doc_tokens)];
     let done = 0;
     const rows = await pooled(tokens, AT_ONCE, async (docToken) => {
-      const { document, error, id } = await readOnce(docToken);
+      const { document, error, id, why } = await readOnce(docToken);
       let row = { token: docToken, error };
       const parent = document && envelopeOf(document);
       if (parent) {
@@ -1062,15 +1062,19 @@ function createServer({
       }
       done += 1;
       if (say) say(`${done} of ${tokens.length} documents read`);
-      return { failed: !document, text: JSON.stringify({ ...filter(row), ...(id ? { log_entry: id } : {}) }) };
+      return { failed: !document, kept: Boolean(id), lost: Boolean(why), text: JSON.stringify({ ...filter(row), ...(id ? { log_entry: id } : {}), ...(why ? { not_kept: why } : {}) }) };
     });
-    const text = `[\n${rows.map((row) => row.text).join(',\n')}\n]\n\nThe full answers are kept in the user's log, each in the entry its log_entry names.`;
+    const lost = rows.some((row) => row.lost);
+    const note = rows.some((row) => row.kept)
+      ? `The full answers are kept in the user's log, each in the entry its log_entry names.${lost ? ' Those with not_kept could not be saved there.' : ''}`
+      : lost && "The full answers could not be saved to the user's log.";
+    const text = `[\n${rows.map((row) => row.text).join(',\n')}\n]${note ? `\n\n${note}` : ''}`;
     return rows.every((row) => row.failed) ? failure(text) : { content: [{ type: 'text', text }] };
   }
 
   // Several calls of one write with a single approval, which is for that very list: every call is
   // checked before the user is asked, the form shows them all, and they go one by one, each with
-  // the copy it keeps and a line of the log of its own, until one fails.
+  // the copy it keeps and a line of the log of its own, until one fails or its answer cannot be kept.
   async function repeatWrite(tool, args, { params, requestId, who }) {
     const { calls } = args;
     const repeated = toolNamed(args.tool);
@@ -1126,6 +1130,8 @@ function createServer({
     const told = [];
     let done = 0;
     let stopped = '';
+    let saved = 0;
+    let unkept = null;
     let cancelled = false;
     if (requestId !== undefined) running.set(requestId, () => { cancelled = true; });
     for (const [i, one] of calls.entries()) {
@@ -1135,22 +1141,16 @@ function createServer({
       const entry = kept ? ` (${kept.id === null ? `not kept in the user's log: ${kept.why}` : `log entry ${kept.id}`})` : '';
       told.push(`call ${i + 1}: ${said}${entry}`);
       if (say) say(`${i + 1} of ${calls.length} sent`);
-      if (!fine) {
-        stopped = { answered: 'failed', lost: 'got no answer and may have arrived', unsent: 'could not be sent' }[sent.state];
-        break;
-      }
-      done += 1;
+      if (fine) done += 1;
+      else stopped = { answered: 'failed', lost: 'got no answer and may have arrived', unsent: 'could not be sent' }[sent.state];
+      if (kept && kept.id !== null) saved += 1;
+      else if (kept) unkept = kept.why;
+      // Without its answer in the log the user has nothing to go back to, so no other is sent.
+      if (!fine || unkept !== null) break;
     }
     running.delete(requestId);
-    const note = "Fields marked [hidden] are not shown here. The full answers are kept in the user's log, each in the entry beside it.";
-    if (done === calls.length) return { content: [{ type: 'text', text: `All ${done} calls of ${repeated.name} were done.\n\n${told.join('\n')}\n\n${note}` }] };
-    const next = done + (stopped ? 2 : 1);
-    const outcome = [
-      done === 0 ? `None of the ${calls.length} calls of ${repeated.name} was done` : `${done} of ${calls.length} calls of ${repeated.name} ${done === 1 ? 'was' : 'were'} done`,
-      ...(stopped ? [`call ${done + 1} ${stopped}`] : []),
-      ...(next <= calls.length ? [`${placesOf(next, calls.length)} ${next === calls.length ? 'was' : 'were'} not sent${cancelled ? ': the call was cancelled' : ''}`] : []),
-    ].join('; ');
-    return failure(`${outcome}. Do not send again the ones that were done.\n\n${told.join('\n')}\n\n${note}`);
+    const report = reportOf({ name: repeated.name, of: calls.length, told, done, stopped, unkept, kept: saved, cancelled });
+    return report.fine ? { content: [{ type: 'text', text: report.text }] } : failure(report.text);
   }
 
   // The folder a download goes to, as the system knows it, or what keeps it from being one.

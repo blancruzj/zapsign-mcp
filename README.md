@@ -303,8 +303,8 @@ room for it, it is what goes first. When the calls do not fit, nothing is asked 
 do. Two fields that would read the same are refused, since you could not tell which one is sent.
 
 Your approval is for that very list, once. The calls go one by one, in order, each with the copy it keeps and its
-own line in the log, and stop at the first that fails; the agent is told which were done, which failed (or may
-have arrived without an answer) and which were not sent. It does not take `sign_in_batch` or `download_documents`,
+own line in the log, and stop at the first that fails or whose answer the log could not keep; the agent is told
+which were done, which failed (or may have arrived without an answer) and which were not sent. It does not take `sign_in_batch` or `download_documents`,
 which already take many.
 
 What the calls act on is there by its whole name while it fits. When it does not, what the names share is said

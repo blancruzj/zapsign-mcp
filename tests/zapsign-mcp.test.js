@@ -587,6 +587,32 @@ test('get_documents_status gives the state of each document and each signer, and
   assert.deepEqual([entry.tool, entry.arguments, entry.status, entry.response], ['get_documents_status', { doc_token: 'doc-token-000' }, 200, document]);
 });
 
+test('get_documents_status says which answers could not be kept in the log', async () => {
+  const documents = Object.fromEntries(many(2).map((token) => [token, { ...DOC, token }]));
+  const { server, root } = statusServer(documents);
+  fs.writeFileSync(path.join(root, 'sandbox'), 'a file where the folder should be');
+  const r = await tool(server, 'get_documents_status', { doc_tokens: many(2) });
+  assert.equal(r.result.isError, undefined);
+  for (const row of rowsIn(r)) assert.match(row.not_kept, /^(?:ENOTDIR|EEXIST)$/);
+  assert.match(r.result.content[0].text, /The full answers could not be saved to the user's log\.$/);
+  // Only some of them: the folder of the log goes with the second read.
+  const root2 = temp('zs-');
+  const { server: half } = statusServer(documents, {
+    logRoot: root2,
+    fetch: async (url) => {
+      if (url.includes('001')) {
+        await until(() => fs.existsSync(path.join(root2, 'sandbox')));
+        fs.rmSync(path.join(root2, 'sandbox'), { recursive: true });
+        fs.writeFileSync(path.join(root2, 'sandbox'), '');
+      }
+      return reply(200, documents[url.split('/').at(-2)])();
+    },
+  });
+  const some = await tool(half, 'get_documents_status', { doc_tokens: many(2) });
+  assert.deepEqual(rowsIn(some).map((row) => [typeof row.log_entry, typeof row.not_kept]), [['string', 'undefined'], ['undefined', 'string']]);
+  assert.match(some.result.content[0].text, /kept in the user's log, each in the entry its log_entry names\. Those with not_kept could not be saved there\.$/);
+});
+
 test('an extra document is said to be one, with the state of its envelope, which is read once', async () => {
   const extra = (token) => ({ token, name: 'Annex', original_file: 'https://zapsign.s3.amazonaws.com/a.pdf', parent_doc_token: 'envelope-1' });
   const { server, asked } = statusServer({
@@ -2797,6 +2823,33 @@ test('declined or closed, none of its calls is sent', async () => {
     assert.match(said(r), why);
     assert.deepEqual(changes(asked), []);
   }
+});
+
+test('it stops at the first call whose answer could not be kept, and says so', async () => {
+  // The log cannot be written any more from the call of that place on.
+  const from = async (place) => {
+    const seen = [];
+    const logRoot = temp('zs-');
+    const fetch = repeatFetch(seen, (n) => {
+      if (n === place) { fs.rmSync(logRoot, { recursive: true }); fs.writeFileSync(logRoot, 'a file where the log should be'); }
+      return reply(200, { ok: true })();
+    });
+    const r = await modernTool(modernServer({ logRoot, fetch, level: 'none' }).server, 'repeat_write', again('resend_notifications', docs(4)));
+    return { r, sent: seen.filter((line) => !line.startsWith('GET ')).length };
+  };
+  const second = await from(2);
+  assert.equal(second.sent, 2);
+  assert.equal(second.r.result.isError, true);
+  assert.match(said(second.r), /^2 of 4 calls of resend_notifications were done; the answer of call 2 could not be saved to the user's log \((?:ENOTDIR|EEXIST)\); calls 3 and 4 were not sent\. Do not send again the ones that were done\./);
+  assert.match(said(second.r), /The full answers are kept in the user's log, each in the entry beside it, but for that of call 2\.$/);
+  const first = await from(1);
+  assert.equal(first.sent, 1);
+  assert.match(said(first.r), /^1 of 4 calls of resend_notifications was done; the answer of call 1 could not be saved .*; calls 2 to 4 were not sent\./);
+  assert.doesNotMatch(said(first.r), /are kept in the user's log/);
+  // With nothing left to stop, everything was done all the same.
+  const last = await from(4);
+  assert.equal(last.r.result.isError, undefined);
+  assert.match(said(last.r), /^All 4 calls of resend_notifications were done, but the answer of call 4 could not be saved to the user's log/);
 });
 
 test('it stops at the first error and says which calls were done, which failed and which were not sent', async () => {
